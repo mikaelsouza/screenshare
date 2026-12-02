@@ -96,7 +96,11 @@ export class Mesh {
   private syncSendingBudgets(excludePeerId?: PeerId): void {
     if (this.capture === null) return;
     for (const [id, link] of this.links) {
-      if (id !== excludePeerId) void link.reapplyEncoding();
+      if (id !== excludePeerId) {
+        void link.reapplyEncoding().catch((err: unknown) => {
+          console.warn(`[mesh] syncSendingBudgets ${id}`, err);
+        });
+      }
     }
   }
 
