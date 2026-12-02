@@ -195,13 +195,13 @@ function fakeSender(initial: Record<string, unknown>) {
 const PRESET = { label: "720p 60fps", width: 1280, height: 720, frameRate: 60, maxBitrate: 6_000_000 };
 
 describe("applyVideoEncoding", () => {
-  it("applies the preset's bitrate, framerate, and maintain-framerate degradationPreference", async () => {
+  it("applies the preset's bitrate, framerate, and default clarity degradationPreference", async () => {
     const f = fakeSender({ active: true });
     await applyVideoEncoding(f.sender, PRESET);
     expect(f.current()["maxBitrate"]).toBe(6_000_000);
     expect(f.current()["maxFramerate"]).toBe(60);
     expect(f.current()["scaleResolutionDownBy"]).toBe(1);
-    expect(f.sender.getParameters().degradationPreference).toBe("maintain-framerate");
+    expect(f.sender.getParameters().degradationPreference).toBe("maintain-framerate-and-resolution");
   });
 
   it("applies every defined QUALITY_PRESETS ceiling accurately", async () => {
@@ -249,7 +249,7 @@ describe("applyVideoEncoding", () => {
 
   it("sets maintain-framerate-and-resolution in clarity mode and falls back through maintain-resolution to maintain-framerate with fresh transaction IDs", async () => {
     const { DEFAULT_DEGRADATION_MODE } = await import("@src/quality");
-    expect(DEFAULT_DEGRADATION_MODE).toBe("framerate");
+    expect(DEFAULT_DEGRADATION_MODE).toBe("clarity");
 
     const fClarity = fakeSender({ active: true });
     await applyVideoEncoding(fClarity.sender, PRESET, "clarity");
@@ -490,5 +490,73 @@ describe("tuneReceiverLatency", () => {
       set: () => { throw new Error("read only"); },
     });
     expect(() => tuneReceiverLatency(receiver, 10)).not.toThrow();
+  });
+});
+
+describe("dynamic uplink bitrate budgeting", () => {
+  it("computes per-viewer maxBitrate across viewer counts and presets", async () => {
+    const { QUALITY_PRESETS } = await import("@src/capture");
+    const { computeDynamicMaxBitrate, resolveEffectivePreset } = await import("@src/quality");
+
+    // 1080p60: ceiling 24M, floor 8M, budget 84M / N
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 1)).toBe(24_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 2)).toBe(24_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 3)).toBe(24_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 4)).toBe(21_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 5)).toBe(16_800_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 6)).toBe(14_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 8)).toBe(10_500_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], 12)).toBe(8_000_000);
+
+    // 1080p30: ceiling 16M, floor 6M
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p30"], 1)).toBe(16_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p30"], 4)).toBe(16_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p30"], 6)).toBe(14_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p30"], 8)).toBe(10_500_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p30"], 12)).toBe(7_000_000);
+
+    // 720p60: ceiling 12M, floor 5M
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["720p60"], 1)).toBe(12_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["720p60"], 6)).toBe(12_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["720p60"], 8)).toBe(10_500_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["720p60"], 12)).toBe(7_000_000);
+
+    // 720p30: ceiling 8M, floor 4M
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["720p30"], 1)).toBe(8_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["720p30"], 8)).toBe(8_000_000);
+    expect(computeDynamicMaxBitrate(QUALITY_PRESETS["720p30"], 12)).toBe(7_000_000);
+
+    // Invalid viewer counts fall back to 1 viewer
+    for (const bad of [0, -3, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(computeDynamicMaxBitrate(QUALITY_PRESETS["1080p60"], bad)).toBe(24_000_000);
+    }
+
+    // Custom preset without minBitrate defaults floor to Math.floor(maxBitrate / 3)
+    const custom = { label: "custom", width: 1280, height: 720, frameRate: 60, maxBitrate: 30_000_000 };
+    expect(computeDynamicMaxBitrate(custom, 12)).toBe(10_000_000);
+
+    // resolveEffectivePreset preserves identity when unchanged, returns updated copy when scaled
+    expect(resolveEffectivePreset(QUALITY_PRESETS["1080p60"], 1)).toBe(QUALITY_PRESETS["1080p60"]);
+    expect(resolveEffectivePreset(QUALITY_PRESETS["1080p60"], 4)).toEqual({
+      ...QUALITY_PRESETS["1080p60"],
+      maxBitrate: 21_000_000,
+    });
+  });
+
+  it("computes per-viewer x-google-start-bitrate in kbps across viewer counts and invalid inputs", async () => {
+    const { computeDynamicStartBitrateKbps, DEFAULT_START_BITRATE_KBPS } = await import("@src/quality");
+    expect(DEFAULT_START_BITRATE_KBPS).toBe(4000);
+
+    expect(computeDynamicStartBitrateKbps(1)).toBe(6000);
+    expect(computeDynamicStartBitrateKbps(2)).toBe(6000);
+    expect(computeDynamicStartBitrateKbps(3)).toBe(5333);
+    expect(computeDynamicStartBitrateKbps(4)).toBe(4000);
+    expect(computeDynamicStartBitrateKbps(6)).toBe(2667);
+    expect(computeDynamicStartBitrateKbps(8)).toBe(2000);
+    expect(computeDynamicStartBitrateKbps(12)).toBe(2000);
+
+    for (const bad of [0, -2, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(computeDynamicStartBitrateKbps(bad)).toBe(6000);
+    }
   });
 });

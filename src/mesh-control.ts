@@ -2,8 +2,8 @@ import { type PeerId, z } from "@shared/protocol";
 import type { QualityPreset } from "./capture";
 import { type CodecName, type DegradationMode, mungeOpusSdp, mungeVideoSdp } from "./quality";
 
-export function mungeSdp(sdp: string): string {
-  return mungeVideoSdp(mungeOpusSdp(sdp));
+export function mungeSdp(sdp: string, startBitrateKbps?: number): string {
+  return mungeVideoSdp(mungeOpusSdp(sdp), startBitrateKbps);
 }
 
 export interface MeshOptions {

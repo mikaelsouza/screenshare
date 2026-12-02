@@ -10,7 +10,33 @@ export type CodecName = "h264" | "av1";
 
 export type DegradationMode = "framerate" | "clarity";
 
-export const DEFAULT_DEGRADATION_MODE: DegradationMode = "framerate";
+export const DEFAULT_DEGRADATION_MODE: DegradationMode = "clarity";
+
+export const TARGET_UPLINK_BUDGET_BPS: number = 84_000_000;
+export const START_BITRATE_BUDGET_KBPS: number = 16_000;
+export const MIN_START_BITRATE_KBPS: number = 2000;
+export const MAX_START_BITRATE_KBPS: number = 6000;
+
+export function computeDynamicMaxBitrate(preset: QualityPreset, activeViewers: number): number {
+  const viewers = Number.isFinite(activeViewers) ? Math.max(1, Math.floor(activeViewers)) : 1;
+  const budgetBps = Math.floor(TARGET_UPLINK_BUDGET_BPS / viewers);
+  const rawFloor = preset.minBitrate ?? Math.floor(preset.maxBitrate / 3);
+  const floorBps = Math.max(1, Math.min(preset.maxBitrate, rawFloor));
+  return Math.max(floorBps, Math.min(preset.maxBitrate, budgetBps));
+}
+
+export function computeDynamicStartBitrateKbps(activeViewers: number): number {
+  const viewers = Number.isFinite(activeViewers) ? Math.max(1, Math.floor(activeViewers)) : 1;
+  return Math.max(
+    MIN_START_BITRATE_KBPS,
+    Math.min(MAX_START_BITRATE_KBPS, Math.round(START_BITRATE_BUDGET_KBPS / viewers)),
+  );
+}
+
+export function resolveEffectivePreset(preset: QualityPreset, activeViewers: number): QualityPreset {
+  const maxBitrate = computeDynamicMaxBitrate(preset, activeViewers);
+  return maxBitrate === preset.maxBitrate ? preset : { ...preset, maxBitrate };
+}
 
 /**
  * H.264 is the default *for gaming specifically*: it hits the hardware encoder
@@ -188,7 +214,7 @@ export function mungeOpusSdp(sdp: string): string {
  * Only x-google-start-bitrate is set (never x-google-min-bitrate), so GCC remains
  * free to adapt downward on genuinely constrained links.
  */
-export const DEFAULT_START_BITRATE_KBPS = 6000;
+export const DEFAULT_START_BITRATE_KBPS: number = 4000;
 
 export function mungeVideoSdp(
   sdp: string,

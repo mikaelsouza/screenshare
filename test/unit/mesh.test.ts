@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { SignalData } from "@shared/protocol";
-import type { CaptureResult } from "@src/capture";
+import { QUALITY_PRESETS, type CaptureResult } from "@src/capture";
 import { InviteController } from "@src/controllers/invite-controller";
 import { SessionController } from "@src/controllers/session-controller";
 import { TileController } from "@src/controllers/tile-controller";
@@ -397,44 +397,40 @@ describe("Mesh and PeerLink", () => {
     expect(bobSender.getParameters().encodings?.[0]?.maxBitrate).toBe(8_000_000);
     expect(bobSender.getParameters().encodings?.[0]?.maxFramerate).toBe(60);
     expect(bobSender.getParameters().encodings?.[0]?.active).toBe(true);
-    expect(bobSender.getParameters().degradationPreference).toBe("maintain-framerate");
+    expect(bobSender.getParameters().degradationPreference).toBe("maintain-framerate-and-resolution");
     expect(aaronSender.getParameters().encodings?.[0]?.maxBitrate).toBe(8_000_000);
     expect(aaronSender.getParameters().encodings?.[0]?.maxFramerate).toBe(60);
     expect(aaronSender.getParameters().encodings?.[0]?.active).toBe(false);
-    expect(aaronSender.getParameters().degradationPreference).toBe("maintain-framerate");
-
-    await mesh.setDegradation("clarity");
-    expect(bobSender.getParameters().degradationPreference).toBe("maintain-framerate-and-resolution");
-    expect(bobSender.getParameters().encodings?.[0]?.active).toBe(true);
     expect(aaronSender.getParameters().degradationPreference).toBe("maintain-framerate-and-resolution");
-    expect(aaronSender.getParameters().encodings?.[0]?.active).toBe(false);
-
-    // Late-joining viewer while clarity mode is active receives maintain-framerate-and-resolution on attachCapture
-    mesh.addMember("charlie", false);
-    await new Promise((r) => setTimeout(r, 0));
-    const charlieSender = FakeRTCPeerConnection.instances[2]!.senders[0]!;
-    expect(charlieSender.getParameters().degradationPreference).toBe(
-      "maintain-framerate-and-resolution",
-    );
 
     await mesh.setDegradation("framerate");
     expect(bobSender.getParameters().degradationPreference).toBe("maintain-framerate");
+    expect(bobSender.getParameters().encodings?.[0]?.active).toBe(true);
     expect(aaronSender.getParameters().degradationPreference).toBe("maintain-framerate");
+    expect(aaronSender.getParameters().encodings?.[0]?.active).toBe(false);
+
+    // Late-joining viewer while framerate mode is active receives maintain-framerate on attachCapture
+    mesh.addMember("charlie", false);
+    await new Promise((r) => setTimeout(r, 0));
+    const charlieSender = FakeRTCPeerConnection.instances[2]!.senders[0]!;
     expect(charlieSender.getParameters().degradationPreference).toBe("maintain-framerate");
 
-    // Starting capture when MeshOptions already specifies degradation: "clarity"
-    const clarityMesh = new Mesh(
+    await mesh.setDegradation("clarity");
+    expect(bobSender.getParameters().degradationPreference).toBe("maintain-framerate-and-resolution");
+    expect(aaronSender.getParameters().degradationPreference).toBe("maintain-framerate-and-resolution");
+    expect(charlieSender.getParameters().degradationPreference).toBe("maintain-framerate-and-resolution");
+
+    // Starting capture when MeshOptions already specifies degradation: "framerate"
+    const framerateMesh = new Mesh(
       "alice",
-      { ...defaultOptions, degradation: "clarity" },
+      { ...defaultOptions, degradation: "framerate" },
       (to, data) => sentSignals.push({ to, data }),
       callbacks,
     );
-    clarityMesh.addMember("dave", false);
-    await clarityMesh.setCapture(capture);
+    framerateMesh.addMember("dave", false);
+    await framerateMesh.setCapture(capture);
     const daveSender = FakeRTCPeerConnection.instances[3]!.senders[0]!;
-    expect(daveSender.getParameters().degradationPreference).toBe(
-      "maintain-framerate-and-resolution",
-    );
+    expect(daveSender.getParameters().degradationPreference).toBe("maintain-framerate");
   });
 
   it("handles offer collisions on impolite peer by ignoring colliding offer", async () => {
@@ -2831,6 +2827,116 @@ describe("adversarial persistent-transceiver & race probes", () => {
       "getParameters",
     ]);
     expect(origGet().encodings?.[0]?.active).toBe(false);
+  });
+
+  it("applies dynamic per-viewer bitrate and start-bitrate budgets on cold-start for 4, 6, and 8 viewers", async () => {
+    const videoSdp = [
+      "v=0",
+      "m=video 9 UDP/TLS/RTP/SAVPF 102",
+      "a=rtpmap:102 H264/90000",
+      "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+      "",
+    ].join("\r\n");
+    const createOfferSpy = vi
+      .spyOn(FakeRTCPeerConnection.prototype, "createOffer")
+      .mockResolvedValue({ type: "offer", sdp: videoSdp });
+
+    try {
+      const cases = [
+        { viewers: 4, expectedBitrate: 21_000_000, expectedStartKbps: 4000 },
+        { viewers: 6, expectedBitrate: 14_000_000, expectedStartKbps: 2667 },
+        { viewers: 8, expectedBitrate: 10_500_000, expectedStartKbps: 2000 },
+      ];
+
+      for (const { viewers, expectedBitrate, expectedStartKbps } of cases) {
+        FakeRTCPeerConnection.instances = [];
+        const signals: Array<{ to: string; data: SignalData }> = [];
+        const mesh = new Mesh(
+          "sharer",
+          { ...opts, preset: QUALITY_PRESETS["1080p60"] },
+          (to, data) => signals.push({ to, data }),
+          cb(),
+        );
+        for (let i = 1; i <= viewers; i++) mesh.addMember(`viewer-${i}`, false);
+
+        await mesh.setCapture(makeCapture(false));
+        expect(FakeRTCPeerConnection.instances).toHaveLength(viewers);
+        for (const pc of FakeRTCPeerConnection.instances) {
+          expect(pc.senders[0]?.getParameters().encodings?.[0]?.maxBitrate).toBe(expectedBitrate);
+          pc.onnegotiationneeded?.();
+        }
+        await new Promise((r) => setTimeout(r, 10));
+        const offers = signals.filter((s) => s.data.k === "offer");
+        expect(offers).toHaveLength(viewers);
+        for (const offer of offers) {
+          if (offer.data.k === "offer") {
+            expect(offer.data.sdp).toContain(`x-google-start-bitrate=${expectedStartKbps}`);
+          }
+        }
+      }
+    } finally {
+      createOfferSpy.mockRestore();
+    }
+  });
+
+  it("re-budgets active senders on late-join, peer-leave, and viewer pause/resume while preserving active=false", async () => {
+    const mesh = new Mesh(
+      "sharer",
+      { ...opts, preset: QUALITY_PRESETS["1080p60"] },
+      () => {},
+      cb(),
+    );
+    mesh.addMember("v1", false);
+    mesh.addMember("v2", false);
+    mesh.addMember("v3", false);
+    await mesh.setCapture(makeCapture(false));
+
+    const getBitrate = (idx: number) =>
+      FakeRTCPeerConnection.instances[idx]?.senders[0]?.getParameters().encodings?.[0]?.maxBitrate;
+    const getActive = (idx: number) =>
+      FakeRTCPeerConnection.instances[idx]?.senders[0]?.getParameters().encodings?.[0]?.active;
+
+    // 3 viewers -> full 24 Mbps ceiling
+    expect([0, 1, 2].map(getBitrate)).toEqual([24_000_000, 24_000_000, 24_000_000]);
+
+    // 4th viewer joins mid-share -> all 4 scale down to 21 Mbps
+    mesh.addMember("v4", false);
+    await new Promise((r) => setTimeout(r, 10));
+    expect([0, 1, 2, 3].map(getBitrate)).toEqual([21_000_000, 21_000_000, 21_000_000, 21_000_000]);
+
+    // 5th and 6th viewers join -> all 6 scale down to 14 Mbps
+    mesh.addMember("v5", false);
+    mesh.addMember("v6", false);
+    await new Promise((r) => setTimeout(r, 10));
+    expect([0, 1, 2, 3, 4, 5].map(getBitrate)).toEqual([
+      14_000_000, 14_000_000, 14_000_000, 14_000_000, 14_000_000, 14_000_000,
+    ]);
+
+    // v5 and v6 pause viewing -> active viewers drops from 6 to 4, freeing budget to 21 Mbps
+    // while keeping active=false on v5 and v6
+    const ch5 = FakeRTCPeerConnection.instances[4]?.dataChannels[0];
+    const ch6 = FakeRTCPeerConnection.instances[5]?.dataChannels[0];
+    ch5?.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+    ch6?.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+    await new Promise((r) => setTimeout(r, 10));
+    expect([0, 1, 2, 3].map(getBitrate)).toEqual([21_000_000, 21_000_000, 21_000_000, 21_000_000]);
+    expect(getActive(4)).toBe(false);
+    expect(getActive(5)).toBe(false);
+
+    // v5 resumes viewing -> active viewers increases to 5, scaling active senders to 16.8 Mbps
+    ch5?.onmessage?.({ data: JSON.stringify({ c: "view", want: true }) });
+    await new Promise((r) => setTimeout(r, 10));
+    expect([0, 1, 2, 3, 4].map(getBitrate)).toEqual([
+      16_800_000, 16_800_000, 16_800_000, 16_800_000, 16_800_000,
+    ]);
+    expect(getActive(4)).toBe(true);
+    expect(getActive(5)).toBe(false);
+
+    // v5 leaves mid-share -> active viewers drops back to 4, scaling active senders to 21 Mbps
+    mesh.removeMember("v5");
+    await new Promise((r) => setTimeout(r, 10));
+    expect([0, 1, 2, 3].map(getBitrate)).toEqual([21_000_000, 21_000_000, 21_000_000, 21_000_000]);
+    expect(getActive(5)).toBe(false);
   });
 });
 

@@ -13,13 +13,15 @@ export interface QualityPreset {
   readonly frameRate: number;
   /** Encoder ceiling in bits/sec. Applied in quality.ts, not here. */
   readonly maxBitrate: number;
+  /** Per-viewer floor in bits/sec when scaling dynamically across viewers. */
+  readonly minBitrate?: number;
 }
 
 export const QUALITY_PRESETS: Record<QualityPresetName, QualityPreset> = {
-  "1080p60": { label: "1080p 60fps", width: 1920, height: 1080, frameRate: 60, maxBitrate: 12_000_000 },
-  "1080p30": { label: "1080p 30fps", width: 1920, height: 1080, frameRate: 30, maxBitrate: 8_000_000 },
-  "720p60": { label: "720p 60fps", width: 1280, height: 720, frameRate: 60, maxBitrate: 8_000_000 },
-  "720p30": { label: "720p 30fps", width: 1280, height: 720, frameRate: 30, maxBitrate: 6_000_000 },
+  "1080p60": { label: "1080p 60fps", width: 1920, height: 1080, frameRate: 60, maxBitrate: 24_000_000, minBitrate: 8_000_000 },
+  "1080p30": { label: "1080p 30fps", width: 1920, height: 1080, frameRate: 30, maxBitrate: 16_000_000, minBitrate: 6_000_000 },
+  "720p60": { label: "720p 60fps", width: 1280, height: 720, frameRate: 60, maxBitrate: 12_000_000, minBitrate: 5_000_000 },
+  "720p30": { label: "720p 30fps", width: 1280, height: 720, frameRate: 30, maxBitrate: 8_000_000, minBitrate: 4_000_000 },
 };
 
 export const DEFAULT_PRESET: QualityPresetName = "1080p60";
