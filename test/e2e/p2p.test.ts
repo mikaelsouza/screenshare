@@ -501,16 +501,34 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
           .filter((pc) => pc.connectionState !== "closed")
           .flatMap((pc) => pc.getSenders())
           .filter((sender) => sender.track?.kind === "video");
-        return (
-          senders.length > 0 &&
-          senders.every((sender) => {
+        if (senders.length === 0) return false;
+        const calls = window.__setParamsCalls ?? [];
+        const clarityCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-framerate-and-resolution",
+        );
+        if (clarityCalls.length < senders.length) return false;
+        if (clarityCalls.every((call) => call.ok)) {
+          return senders.every((sender) => {
             const pref: string | undefined = sender.getParameters().degradationPreference;
-            return pref === "maintain-framerate-and-resolution" || pref === "maintain-resolution";
-          })
+            return pref === "maintain-framerate-and-resolution";
+          });
+        }
+        const resolutionCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-resolution" && call.ok,
+        );
+        if (resolutionCalls.length >= senders.length) {
+          return senders.every((sender) => sender.getParameters().degradationPreference === "maintain-resolution");
+        }
+        const fallbackCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-framerate" && call.ok,
+        );
+        return (
+          fallbackCalls.length >= senders.length &&
+          senders.every((sender) => sender.getParameters().degradationPreference === "maintain-framerate")
         );
       }),
       true,
-      "sharer video senders must start with Focus Clarity degradationPreference",
+      "sharer video senders must start with Focus Clarity degradationPreference (or valid fallback)",
     );
     await sharer.evaluate(() => {
       window.__setParamsCalls = [];
@@ -581,6 +599,12 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
             const pref: string | undefined = sender.getParameters().degradationPreference;
             return pref === "maintain-framerate-and-resolution";
           });
+        }
+        const resolutionCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-resolution" && call.ok,
+        );
+        if (resolutionCalls.length >= senders.length) {
+          return senders.every((sender) => sender.getParameters().degradationPreference === "maintain-resolution");
         }
         const fallbackCalls = calls.filter(
           (call) => call.degradationPreference === "maintain-framerate" && call.ok,
