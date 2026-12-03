@@ -203,7 +203,18 @@ await describe("network-impaired WebRTC P2P E2E", { concurrency: 1 }, async () =
     const encoded = await host.evaluate(encodedFrames);
     assert.ok(encoded >= 5, `expected host to encode frames under impairment, got ${String(encoded)}`);
 
-    // Switch Focus Framerate -> Focus Clarity -> Focus Framerate under impairment
+    // Switch Focus Clarity -> Focus Framerate -> Focus Clarity under impairment
+    assert.equal(await host.textContent("#degradation-btn-label"), "Focus Clarity");
+    await host.click("#degradation-btn");
+    await host.click('#degradation-list button[data-degradation="framerate"]');
+    assert.equal(await host.textContent("#degradation-btn-label"), "Focus Framerate");
+    await waitFor(
+      host,
+      () => window.__setParamsCalls?.at(-1)?.degradationPreference === "maintain-framerate",
+      { label: "host applied Focus Framerate setParameters", timeout: 10_000 },
+    );
+    await waitForDecodedAdvance(viewer, 3, "impaired Focus Framerate delivery");
+
     await host.click("#degradation-btn");
     await host.click('#degradation-list button[data-degradation="clarity"]');
     assert.equal(await host.textContent("#degradation-btn-label"), "Focus Clarity");
@@ -217,19 +228,9 @@ await describe("network-impaired WebRTC P2P E2E", { concurrency: 1 }, async () =
               call.degradationPreference === "maintain-resolution",
           ),
         ),
-      { label: "host applied Focus Clarity setParameters", timeout: 10_000 },
+      { label: "host restored Focus Clarity setParameters", timeout: 10_000 },
     );
-    await waitForDecodedAdvance(viewer, 3, "impaired Focus Clarity delivery");
-
-    await host.click("#degradation-btn");
-    await host.click('#degradation-list button[data-degradation="framerate"]');
-    assert.equal(await host.textContent("#degradation-btn-label"), "Focus Framerate");
-    await waitFor(
-      host,
-      () => window.__setParamsCalls?.at(-1)?.degradationPreference === "maintain-framerate",
-      { label: "host restored Focus Framerate setParameters", timeout: 10_000 },
-    );
-    await waitForDecodedAdvance(viewer, 3, "impaired Focus Framerate restore");
+    await waitForDecodedAdvance(viewer, 3, "impaired Focus Clarity restore");
   });
 
   await it("recovers share stop/restart and simultaneous mutual-share glare without m=-line bloat or page errors", async () => {

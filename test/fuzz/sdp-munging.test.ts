@@ -150,7 +150,7 @@ describe("Fuzzing Suite: Opus & Video SDP Munging (Feature 42)", () => {
   });
 
   it("fuzzes applyVideoEncoding and applyAudioEncoding across arbitrary presets and sender parameter structures", async () => {
-    const { applyAudioEncoding, applyVideoEncoding } = await import("@src/quality");
+    const { applyAudioEncoding, applyVideoEncoding, DEFAULT_DEGRADATION_MODE } = await import("@src/quality");
 
     const presetArb = fc.record({
       label: fc.string({ minLength: 1, maxLength: 20 }),
@@ -233,9 +233,10 @@ describe("Fuzzing Suite: Opus & Video SDP Munging (Feature 42)", () => {
 
           const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
           try {
+            const effectiveMode = mode ?? DEFAULT_DEGRADATION_MODE;
             await applyVideoEncoding(sender, preset, mode);
             const expectedErrors =
-              mode !== "clarity"
+              effectiveMode !== "clarity"
                 ? 0
                 : claritySupport === "full"
                   ? 0
@@ -251,7 +252,7 @@ describe("Fuzzing Suite: Opus & Video SDP Munging (Feature 42)", () => {
             expect(vEnc["scaleResolutionDownBy"]).toBe(1);
             expect(vEnc["active"]).toBe(initialActive);
             const expectedPref =
-              mode !== "clarity"
+              effectiveMode !== "clarity"
                 ? "maintain-framerate"
                 : claritySupport === "full"
                   ? "maintain-framerate-and-resolution"

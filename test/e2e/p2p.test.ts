@@ -494,21 +494,77 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
 
     // Verify live Quality (#preset-btn), Codec (#codec-btn), and Stream Priority (#degradation-btn)
     // popover changes while streaming keep the stream alive and restore keyboard focus to the trigger button:
-    assert.equal(await sharer.textContent("#degradation-btn-label"), "Focus Framerate");
+    assert.equal(await sharer.textContent("#degradation-btn-label"), "Focus Clarity");
     assert.equal(
       await sharer.evaluate(() => {
         const senders = window.__pcs
           .filter((pc) => pc.connectionState !== "closed")
           .flatMap((pc) => pc.getSenders())
           .filter((sender) => sender.track?.kind === "video");
+        if (senders.length === 0) return false;
+        const calls = window.__setParamsCalls ?? [];
+        const clarityCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-framerate-and-resolution",
+        );
+        if (clarityCalls.length < senders.length) return false;
+        if (clarityCalls.every((call) => call.ok)) {
+          return senders.every((sender) => {
+            const pref: string | undefined = sender.getParameters().degradationPreference;
+            return pref === "maintain-framerate-and-resolution";
+          });
+        }
+        const resolutionCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-resolution" && call.ok,
+        );
+        if (resolutionCalls.length >= senders.length) {
+          return senders.every((sender) => sender.getParameters().degradationPreference === "maintain-resolution");
+        }
+        const fallbackCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-framerate" && call.ok,
+        );
         return (
-          senders.length > 0 &&
+          fallbackCalls.length >= senders.length &&
           senders.every((sender) => sender.getParameters().degradationPreference === "maintain-framerate")
         );
       }),
       true,
-      "sharer video senders must start with maintain-framerate",
+      "sharer video senders must start with Focus Clarity degradationPreference (or valid fallback)",
     );
+    await sharer.evaluate(() => {
+      window.__setParamsCalls = [];
+    });
+    await sharer.click("#degradation-btn");
+    await sharer.focus('#degradation-list button[data-degradation="framerate"]');
+    await sharer.click('#degradation-list button[data-degradation="framerate"]');
+    assert.equal(
+      await sharer.evaluate(() => document.activeElement?.id),
+      "degradation-btn",
+      "selecting Focus Framerate must restore focus to #degradation-btn",
+    );
+    assert.equal(await sharer.textContent("#degradation-btn-label"), "Focus Framerate");
+    assert.equal(
+      await sharer.evaluate(() => localStorage.getItem("stream-degradation")),
+      "framerate",
+    );
+    await waitFor(
+      sharer,
+      () => {
+        const senders = window.__pcs
+          .filter((pc) => pc.connectionState !== "closed")
+          .flatMap((pc) => pc.getSenders())
+          .filter((sender) => sender.track?.kind === "video");
+        const framerateCalls = (window.__setParamsCalls ?? []).filter(
+          (call) => call.degradationPreference === "maintain-framerate" && call.ok,
+        );
+        return (
+          senders.length > 0 &&
+          framerateCalls.length >= senders.length &&
+          senders.every((sender) => sender.getParameters().degradationPreference === "maintain-framerate")
+        );
+      },
+      { label: "sharer video sender framerate degradationPreference update" },
+    );
+
     await sharer.evaluate(() => {
       window.__setParamsCalls = [];
     });
@@ -544,6 +600,12 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
             return pref === "maintain-framerate-and-resolution";
           });
         }
+        const resolutionCalls = calls.filter(
+          (call) => call.degradationPreference === "maintain-resolution" && call.ok,
+        );
+        if (resolutionCalls.length >= senders.length) {
+          return senders.every((sender) => sender.getParameters().degradationPreference === "maintain-resolution");
+        }
         const fallbackCalls = calls.filter(
           (call) => call.degradationPreference === "maintain-framerate" && call.ok,
         );
@@ -552,42 +614,7 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
           senders.every((sender) => sender.getParameters().degradationPreference === "maintain-framerate")
         );
       },
-      { label: "sharer video sender clarity degradationPreference update" },
-    );
-
-    await sharer.evaluate(() => {
-      window.__setParamsCalls = [];
-    });
-    await sharer.click("#degradation-btn");
-    await sharer.focus('#degradation-list button[data-degradation="framerate"]');
-    await sharer.click('#degradation-list button[data-degradation="framerate"]');
-    assert.equal(
-      await sharer.evaluate(() => document.activeElement?.id),
-      "degradation-btn",
-      "selecting Focus Framerate must restore focus to #degradation-btn",
-    );
-    assert.equal(await sharer.textContent("#degradation-btn-label"), "Focus Framerate");
-    assert.equal(
-      await sharer.evaluate(() => localStorage.getItem("stream-degradation")),
-      "framerate",
-    );
-    await waitFor(
-      sharer,
-      () => {
-        const senders = window.__pcs
-          .filter((pc) => pc.connectionState !== "closed")
-          .flatMap((pc) => pc.getSenders())
-          .filter((sender) => sender.track?.kind === "video");
-        const framerateCalls = (window.__setParamsCalls ?? []).filter(
-          (call) => call.degradationPreference === "maintain-framerate" && call.ok,
-        );
-        return (
-          senders.length > 0 &&
-          framerateCalls.length >= senders.length &&
-          senders.every((sender) => sender.getParameters().degradationPreference === "maintain-framerate")
-        );
-      },
-      { label: "sharer video sender framerate degradationPreference restore" },
+      { label: "sharer video sender clarity degradationPreference restore" },
     );
 
     await sharer.click("#preset-btn");
