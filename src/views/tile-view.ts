@@ -133,14 +133,13 @@ export class TileView {
     video.addEventListener("loadedmetadata", updateAspect);
     video.addEventListener("resize", updateAspect);
     wrap.addEventListener("dblclick", (ev) => {
-      if (ev.target instanceof Element && ev.target.closest("button, input")) return;
+      if (document.fullscreenElement === wrap || (ev.target instanceof Element && ev.target.closest("button, input"))) return;
       if (this.ctrl.visibleTileCount() >= 2) this.setFocusedTile(peerId);
     });
     wrap.addEventListener("click", (ev) => {
-      if (this.ctrl.focusedPeerId !== null && this.ctrl.focusedPeerId !== peerId) {
-        if (ev.target instanceof Element && ev.target.closest("button, input")) return;
-        this.setFocusedTile(peerId);
-      }
+      if (document.fullscreenElement === wrap || this.ctrl.focusedPeerId === null || this.ctrl.focusedPeerId === peerId) return;
+      if (ev.target instanceof Element && ev.target.closest("button, input")) return;
+      this.setFocusedTile(peerId);
     });
   }
 
@@ -395,13 +394,14 @@ export class TileView {
   private renderViewControls(c: TileControlElements, peerId: PeerId, name: string): void {
     const isCover = c.wrap.dataset["fit"] === "cover";
     setButtonIcon(c.fitBtn, isCover ? "fitContain" : "fitCover");
-    c.fitBtn.title = isCover ? `Fit ${name} to window (show whole screen)` : `Fill window with ${name} (crop black bars)`;
+    c.fitBtn.title = isCover ? `Show full frame for ${name} (fit)` : `Crop ${name} to fill tile (remove black bars)`;
     c.fitBtn.setAttribute("aria-label", c.fitBtn.title);
     c.fitBtn.setAttribute("aria-pressed", String(isCover));
 
+    const isFs = document.fullscreenElement === c.wrap;
     const isFocused = this.ctrl.focusedPeerId === peerId;
     setButtonIcon(c.focusBtn, isFocused ? "unfocus" : "focus");
-    c.focusBtn.title = isFocused ? `Unfocus ${name}` : `Focus ${name} (double-click also focuses)`;
+    c.focusBtn.title = isFocused ? `Unfocus ${name}` : isFs ? `Focus ${name}` : `Focus ${name} (double-click also focuses)`;
     c.focusBtn.setAttribute("aria-label", c.focusBtn.title);
     c.focusBtn.setAttribute("aria-pressed", String(isFocused));
     c.focusBtn.hidden = this.ctrl.visibleTileCount() < 2;
@@ -420,7 +420,6 @@ export class TileView {
     c.statsBtn.setAttribute("aria-label", c.statsBtn.title);
     c.statsBtn.setAttribute("aria-pressed", String(isStats));
 
-    const isFs = document.fullscreenElement === c.wrap;
     setButtonIcon(c.fullscreenBtn, isFs ? "exitFullscreen" : "fullscreen");
     c.fullscreenBtn.title = isFs ? `Exit full screen for ${name}` : `Full screen ${name}`;
     c.fullscreenBtn.setAttribute("aria-label", c.fullscreenBtn.title);

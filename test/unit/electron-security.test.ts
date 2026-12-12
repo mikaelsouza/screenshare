@@ -191,7 +191,7 @@ describe("electron/security", () => {
 
   describe("isAllowedPermission", () => {
     it("grants only allowlisted permissions to the trusted origin", () => {
-      for (const perm of ["display-capture", "media", "clipboard-sanitized-write"]) {
+      for (const perm of ["display-capture", "media", "clipboard-sanitized-write", "fullscreen"]) {
         expect({
           perm,
           allowed: isAllowedPermission(perm, `${TRUSTED_ORIGIN}/room`, TRUSTED_ORIGIN),
@@ -203,12 +203,17 @@ describe("electron/security", () => {
       expect(isAllowedPermission("notifications", `${TRUSTED_ORIGIN}/`, TRUSTED_ORIGIN)).toBe(false);
       expect(isAllowedPermission("geolocation", `${TRUSTED_ORIGIN}/`, TRUSTED_ORIGIN)).toBe(false);
       expect(isAllowedPermission("openExternal", `${TRUSTED_ORIGIN}/`, TRUSTED_ORIGIN)).toBe(false);
+      expect(isAllowedPermission("automatic-fullscreen", `${TRUSTED_ORIGIN}/`, TRUSTED_ORIGIN)).toBe(false);
       expect(isAllowedPermission("media", undefined, TRUSTED_ORIGIN)).toBe(false);
       expect(isAllowedPermission("media", "", TRUSTED_ORIGIN)).toBe(false);
+      expect(isAllowedPermission("fullscreen", undefined, TRUSTED_ORIGIN)).toBe(false);
+      expect(isAllowedPermission("fullscreen", "", TRUSTED_ORIGIN)).toBe(false);
       expect(isAllowedPermission("display-capture", "https://evil.example/", TRUSTED_ORIGIN)).toBe(
         false,
       );
+      expect(isAllowedPermission("fullscreen", "https://evil.example/", TRUSTED_ORIGIN)).toBe(false);
       expect(isAllowedPermission("media", `${TRUSTED_ORIGIN}/`, null)).toBe(false);
+      expect(isAllowedPermission("fullscreen", `${TRUSTED_ORIGIN}/`, null)).toBe(false);
     });
   });
 
