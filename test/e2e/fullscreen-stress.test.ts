@@ -773,7 +773,11 @@ await describe("fullscreen & multi-stream stress tests in real Chrome", { concur
 
       await tileB.hover();
       await tileB.locator(".tile-fullscreen").click();
-      await waitFor(viewer, () => document.fullscreenElement === null, { label: "button exit fullscreen", timeout: 10_000 });
+      await waitFor(
+        viewer,
+        () => document.fullscreenElement === null && document.querySelectorAll(".join-chip-mirror").length === 0,
+        { label: "button exit fullscreen and remove join-chip-mirror", interval: 100, timeout: 10_000 },
+      );
 
       const afterExit = await viewer.evaluate(() => ({
         mirrorCount: document.querySelectorAll(".join-chip-mirror").length,
@@ -872,16 +876,20 @@ await describe("fullscreen & multi-stream stress tests in real Chrome", { concur
       assert.equal(trB?.fullscreen, true);
       assert.equal(Math.round(trB.tileRect.width), transferSnap.innerWidth);
       assert.equal(Math.round(trB.tileRect.height), transferSnap.innerHeight);
-      const pressedBtns = await viewer.evaluate(() => ({
-        a: [...document.querySelectorAll<HTMLElement>(".tile:has(.tile-fullscreen)")].find((t) =>
-          (t.querySelector(".tile-label")?.textContent ?? "").startsWith("peerA #"),
-        )?.querySelector(".tile-fullscreen")?.getAttribute("aria-pressed"),
-        b: [...document.querySelectorAll<HTMLElement>(".tile:has(.tile-fullscreen)")].find((t) =>
-          (t.querySelector(".tile-label")?.textContent ?? "").startsWith("peerB #"),
-        )?.querySelector(".tile-fullscreen")?.getAttribute("aria-pressed"),
-      }));
-      assert.equal(pressedBtns.a, "false", "old fullscreen button must update aria-pressed=false after transfer");
-      assert.equal(pressedBtns.b, "true", "new fullscreen button must update aria-pressed=true after transfer");
+      await waitFor(
+        viewer,
+        () => {
+          const tiles = [...document.querySelectorAll<HTMLElement>(".tile:has(.tile-fullscreen)")];
+          const aBtn = tiles
+            .find((t) => (t.querySelector(".tile-label")?.textContent ?? "").startsWith("peerA #"))
+            ?.querySelector(".tile-fullscreen");
+          const bBtn = tiles
+            .find((t) => (t.querySelector(".tile-label")?.textContent ?? "").startsWith("peerB #"))
+            ?.querySelector(".tile-fullscreen");
+          return aBtn?.getAttribute("aria-pressed") === "false" && bBtn?.getAttribute("aria-pressed") === "true";
+        },
+        { label: "fullscreenchange to sync aria-pressed after transfer", interval: 100, timeout: 10_000 },
+      );
 
       // Exiting stacked fullscreen pops tileB back to tileA, and exiting tileA returns to grid cleanly.
       const tileB = tileLocatorByName(viewer, "peerB");
