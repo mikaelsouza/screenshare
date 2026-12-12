@@ -12,10 +12,10 @@ export type DegradationMode = "framerate" | "clarity";
 
 export const DEFAULT_DEGRADATION_MODE: DegradationMode = "clarity";
 
-export const TARGET_UPLINK_BUDGET_BPS: number = 84_000_000;
-export const START_BITRATE_BUDGET_KBPS: number = 16_000;
-export const MIN_START_BITRATE_KBPS: number = 2000;
-export const MAX_START_BITRATE_KBPS: number = 6000;
+const TARGET_UPLINK_BUDGET_BPS = 84_000_000;
+const START_BITRATE_BUDGET_KBPS = 16_000;
+const MIN_START_BITRATE_KBPS = 2000;
+const MAX_START_BITRATE_KBPS = 6000;
 
 export function computeDynamicMaxBitrate(preset: QualityPreset, activeViewers: number): number {
   const viewers = Number.isFinite(activeViewers) ? Math.max(1, Math.floor(activeViewers)) : 1;
