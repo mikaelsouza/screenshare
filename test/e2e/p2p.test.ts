@@ -1024,6 +1024,228 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
     }
   });
 
+  await it("hugs multi-stream tile aspect ratio, distinguishes fit/fullscreen icons, and keeps controls in unfocused fullscreen", async () => {
+    await sharer.click("#share");
+    await viewer.click("#share");
+    try {
+      await waitFor(
+        viewer2,
+        () => {
+          const tiles = [...document.querySelectorAll(".tile:has(.tile-fullscreen)")];
+          if (tiles.length !== 2) return false;
+          return tiles.every((tile) => {
+            const videoEl = tile.querySelector("video");
+            return Boolean(videoEl && videoEl.videoWidth === 1280 && videoEl.videoHeight === 720 && videoEl.readyState >= 2);
+          });
+        },
+        { label: "viewer2 to receive 2 decoded 1280x720 streams", timeout: 30_000 },
+      );
+
+      // Dismiss autoplay unmute overlay if present so clicks target the underlying video cleanly.
+      for (let i = 0; i < 4; i++) {
+        const visibleUnmute = viewer2.locator(".tile-unmute:visible");
+        if ((await visibleUnmute.count()) === 0) break;
+        await visibleUnmute.first().click();
+      }
+
+      // 1. Multi-stream grid tiles must hug their 16:9 stream aspect ratio without tall portrait boxes or scrolling.
+      const gridMetrics = await viewer2.evaluate(() => {
+        const tiles = [...document.querySelectorAll<HTMLElement>(".tile:has(.tile-fullscreen)")];
+        const rects = tiles.map((tile) => {
+          const rect = tile.getBoundingClientRect();
+          const fitPaths = [...tile.querySelectorAll(".tile-fit svg path")].map((p) => p.getAttribute("d"));
+          const fsPaths = [...tile.querySelectorAll(".tile-fullscreen svg path")].map((p) => p.getAttribute("d"));
+          return {
+            width: rect.width,
+            height: rect.height,
+            aspect: rect.height > 0 ? rect.width / rect.height : 0,
+            tileAspectProp: tile.style.getPropertyValue("--tile-aspect").trim(),
+            fitPaths,
+            fsPaths,
+          };
+        });
+        return {
+          rects,
+          scrollX: document.documentElement.scrollWidth > window.innerWidth,
+          scrollY: document.documentElement.scrollHeight > window.innerHeight,
+        };
+      });
+      assert.equal(gridMetrics.rects.length, 2);
+      assert.equal(gridMetrics.scrollX, false);
+      assert.equal(gridMetrics.scrollY, false);
+      for (const item of gridMetrics.rects) {
+        assert.equal(item.tileAspectProp, "1280 / 720");
+        assert.ok(
+          Math.abs(item.aspect - 16 / 9) < 0.05,
+          `expected grid tile aspect ~16/9, got ${String(item.aspect)} (${String(item.width)}x${String(item.height)})`,
+        );
+        assert.notDeepEqual(item.fitPaths, item.fsPaths, "fit icon must be distinct from fullscreen icon");
+      }
+
+      const tiles = viewer2.locator(".tile:has(.tile-fullscreen)");
+      const firstTile = tiles.nth(0);
+      const secondTile = tiles.nth(1);
+
+      // Check active fitContain icon is also distinct from fullscreen icon.
+      await firstTile.hover();
+      await firstTile.locator(".tile-fit").click();
+      const activeFitCompare = await viewer2.evaluate(() => {
+        const tile = document.querySelector(".tile:has(.tile-fullscreen)");
+        if (!tile) throw new Error("Missing first tile");
+        return {
+          fitPaths: [...tile.querySelectorAll(".tile-fit svg path")].map((p) => p.getAttribute("d")),
+          fsPaths: [...tile.querySelectorAll(".tile-fullscreen svg path")].map((p) => p.getAttribute("d")),
+        };
+      });
+      assert.notDeepEqual(activeFitCompare.fitPaths, activeFitCompare.fsPaths, "active fit icon must remain distinct from fullscreen icon");
+      await firstTile.locator(".tile-fit").click();
+
+      // 2. Focus tile 1, verifying tile 2 becomes an unfocused 120px thumbnail with compact hidden controls.
+      await firstTile.locator(".tile-focus").click();
+      const focusedThumb = await viewer2.evaluate(() => {
+        const stage = document.getElementById("stage");
+        const all = [...document.querySelectorAll<HTMLElement>(".tile:has(.tile-fullscreen)")];
+        const t1 = all[0];
+        const t2 = all[1];
+        if (!stage || !t1 || !t2) throw new Error("Missing stage or tiles");
+        const t1Rect = t1.getBoundingClientRect();
+        const vol = t2.querySelector(".tile-volume");
+        const fit = t2.querySelector(".tile-fit");
+        return {
+          t1Focused: t1.classList.contains("tile-focused"),
+          t2Focused: t2.classList.contains("tile-focused"),
+          t1Aspect: t1Rect.height > 0 ? t1Rect.width / t1Rect.height : 0,
+          t2Height: Math.round(t2.getBoundingClientRect().height),
+          stageGridAutoRows: getComputedStyle(stage).gridAutoRows,
+          scrollY: document.documentElement.scrollHeight > window.innerHeight,
+          volDisplay: vol ? getComputedStyle(vol).display : null,
+          fitDisplay: fit ? getComputedStyle(fit).display : null,
+        };
+      });
+      assert.equal(focusedThumb.t1Focused, true);
+      assert.equal(focusedThumb.t2Focused, false);
+      assert.equal(focusedThumb.stageGridAutoRows, "auto");
+      assert.ok(Math.abs(focusedThumb.t1Aspect - 16 / 9) < 0.05, `expected focused tile ~16/9, got ${String(focusedThumb.t1Aspect)}`);
+      assert.equal(focusedThumb.t2Height, 120);
+      assert.equal(focusedThumb.scrollY, false);
+      assert.equal(focusedThumb.volDisplay, "none");
+      assert.equal(focusedThumb.fitDisplay, "none");
+
+      // 3. Fullscreen the unfocused thumbnail tile 2 and verify full expansion, controls, cover mode, and click stability.
+      await secondTile.hover();
+      await secondTile.locator(".tile-fullscreen").click();
+      await waitFor(
+        viewer2,
+        () => {
+          const all = [...document.querySelectorAll(".tile:has(.tile-fullscreen)")];
+          return Boolean(all[1] && document.fullscreenElement === all[1]);
+        },
+        { label: "second tile to enter fullscreen", timeout: 10_000 },
+      );
+
+      const fsState = await viewer2.evaluate(() => {
+        const all = [...document.querySelectorAll<HTMLElement>(".tile:has(.tile-fullscreen)")];
+        const t2 = all[1];
+        if (!t2) throw new Error("Missing second tile");
+        const rect = t2.getBoundingClientRect();
+        const cs = getComputedStyle(t2);
+        const vol = t2.querySelector(".tile-volume");
+        const fit = t2.querySelector(".tile-fit");
+        const pip = t2.querySelector(".tile-pip");
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          aspectRatio: cs.aspectRatio,
+          cursor: cs.cursor,
+          volDisplay: vol ? getComputedStyle(vol).display : null,
+          fitDisplay: fit ? getComputedStyle(fit).display : null,
+          pipDisplay: pip ? getComputedStyle(pip).display : null,
+        };
+      });
+      assert.equal(fsState.width, fsState.innerWidth);
+      assert.equal(fsState.height, fsState.innerHeight);
+      assert.equal(fsState.aspectRatio, "auto");
+      assert.equal(fsState.cursor, "auto");
+      assert.notEqual(fsState.volDisplay, "none");
+      assert.notEqual(fsState.fitDisplay, "none");
+      if (fsState.pipDisplay !== null) assert.notEqual(fsState.pipDisplay, "none");
+
+      // Toggle cover fit while fullscreened on the unfocused tile.
+      await secondTile.hover();
+      await secondTile.locator(".tile-fit").click();
+      const fsCoverFit = await viewer2.evaluate(() => {
+        const t2Video = document.querySelectorAll<HTMLVideoElement>(".tile:has(.tile-fullscreen) video")[1];
+        return t2Video ? getComputedStyle(t2Video).objectFit : null;
+      });
+      assert.equal(fsCoverFit, "cover", "fit=cover must apply when an unfocused tile is fullscreened");
+      await secondTile.locator(".tile-fit").click();
+
+      // Clicking or double-clicking inside the fullscreened video must not steal focus from tile 1.
+      const lateUnmute = secondTile.locator(".tile-unmute:visible");
+      if ((await lateUnmute.count()) > 0) await lateUnmute.first().click();
+      await secondTile.locator("video").click({ position: { x: 200, y: 200 } });
+      const focusAfterVideoClick = await viewer2.evaluate(() => {
+        const all = [...document.querySelectorAll(".tile:has(.tile-fullscreen)")];
+        return {
+          t1Focused: Boolean(all[0]?.classList.contains("tile-focused")),
+          t2Focused: Boolean(all[1]?.classList.contains("tile-focused")),
+          stillFullscreen: document.fullscreenElement === all[1],
+        };
+      });
+      assert.equal(focusAfterVideoClick.t1Focused, true);
+      assert.equal(focusAfterVideoClick.t2Focused, false);
+      assert.equal(focusAfterVideoClick.stillFullscreen, true);
+
+      await secondTile.locator("video").dblclick({ position: { x: 200, y: 200 } });
+      const focusAfterVideoDblClick = await viewer2.evaluate(() => {
+        const all = [...document.querySelectorAll(".tile:has(.tile-fullscreen)")];
+        return {
+          t1Focused: Boolean(all[0]?.classList.contains("tile-focused")),
+          t2Focused: Boolean(all[1]?.classList.contains("tile-focused")),
+          stillFullscreen: document.fullscreenElement === all[1],
+        };
+      });
+      assert.equal(focusAfterVideoDblClick.t1Focused, true);
+      assert.equal(focusAfterVideoDblClick.t2Focused, false);
+      assert.equal(focusAfterVideoDblClick.stillFullscreen, true);
+
+      // Exit fullscreen and clear focus cleanly.
+      await secondTile.hover();
+      await secondTile.locator(".tile-fullscreen").click();
+      await waitFor(viewer2, () => document.fullscreenElement === null, {
+        label: "second tile to exit fullscreen",
+        timeout: 10_000,
+      });
+      await firstTile.hover();
+      await firstTile.locator(".tile-focus").click();
+      await waitFor(
+        viewer2,
+        () => !document.getElementById("stage")?.classList.contains("has-focused"),
+        { label: "stage focus to clear", timeout: 10_000 },
+      );
+      assert.deepEqual(await viewer2.evaluate(() => window.__csp), [], "viewer2 hit a CSP violation");
+    } finally {
+      await viewer2.evaluate(() => (document.fullscreenElement ? document.exitFullscreen().catch(() => {}) : undefined));
+      for (const peerPage of [sharer, viewer]) {
+        const isSharingNow = await peerPage.evaluate(() => document.getElementById("share")?.textContent === "Stop sharing");
+        if (isSharingNow) await peerPage.click("#share");
+      }
+      for (const [label, peerPage] of [
+        ["sharer", sharer],
+        ["viewer", viewer],
+        ["viewer2", viewer2],
+      ] as const) {
+        await waitFor(
+          peerPage,
+          () => window.__pcs.every((pc) => pc.connectionState === "closed"),
+          { label: `${label} links to close after tile-layout test`, timeout: 15_000 },
+        );
+      }
+    }
+  });
+
   await it("lets only the room's creator remove people and lock the room", async () => {
     for (const p of [sharer, viewer]) {
       if (await p.evaluate(() => document.getElementById("roster")?.hidden ?? true)) {

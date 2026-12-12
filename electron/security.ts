@@ -15,6 +15,7 @@ const ALLOWED_PERMISSIONS: ReadonlySet<string> = new Set([
   "display-capture",
   "media",
   "clipboard-sanitized-write",
+  "fullscreen",
 ]);
 
 /** Return true if `value` contains ASCII C0/DEL control characters. */

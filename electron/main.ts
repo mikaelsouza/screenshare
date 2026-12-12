@@ -340,7 +340,7 @@ function setupMediaHandlers(): void {
     if (isTrustedFrameUrl(event.senderFrame?.url, trustedOrigin)) audioSession.stop();
   });
 
-  // 2. Permission request handler for display-capture, media & clipboard (trusted origin only,
+  // 2. Permission request handler for display-capture, media, clipboard & fullscreen (trusted origin only,
   //    since the app now loads remote content)
   session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
     callback(isAllowedPermission(permission, details.requestingUrl, trustedOrigin));

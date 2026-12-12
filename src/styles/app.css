@@ -658,7 +658,7 @@ footer.app-bar {
   grid-auto-rows: minmax(0, 1fr);
   gap: 12px;
   padding: 12px;
-  align-content: center;
+  align-content: safe center;
   justify-items: center;
   align-items: center;
   min-height: 0;
@@ -734,9 +734,11 @@ footer.app-bar {
 .tile {
   position: relative;
   width: auto;
-  height: 100%;
+  height: auto;
   max-width: 100%;
   max-height: 100%;
+  min-width: 0;
+  min-height: 0;
   background: #000;
   border: 1px solid var(--border-color);
   border-radius: 8px;
@@ -746,63 +748,77 @@ footer.app-bar {
   justify-self: center;
   align-self: center;
 }
-#stage:not(.has-focused) .tile[data-fit="cover"] {
+#stage:not(.has-focused):not(:has(.tile:not([hidden]) ~ .tile:not([hidden]))) .tile[data-fit="cover"]:not(:fullscreen) {
   width: 100% !important;
   height: 100% !important;
   aspect-ratio: auto !important;
 }
-#stage:not(.has-focused) .tile[data-fit="cover"] video {
+#stage:not(.has-focused):not(:has(.tile:not([hidden]) ~ .tile:not([hidden]))) .tile[data-fit="cover"]:not(:fullscreen) video {
+  width: 100%;
+  height: 100%;
+}
+#stage:not(.has-focused) .tile[data-fit="cover"]:not(:fullscreen) video {
   object-fit: cover !important;
 }
 #stage.has-focused {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(214px, 1fr));
-  grid-template-rows: 1fr auto;
+  grid-template-columns: repeat(auto-fit, minmax(min(214px, 100%), 1fr));
+  grid-template-rows: minmax(min(200px, 50%), 1fr) auto;
+  grid-auto-rows: auto;
+  align-content: start;
   gap: 12px;
 }
-#stage.has-focused .tile.tile-focused {
+#stage.has-focused .tile.tile-focused:not(:fullscreen) {
   grid-column: 1 / -1;
   grid-row: 1;
-  height: 100%;
   width: auto;
+  height: auto;
   max-width: 100%;
   max-height: 100%;
+  min-width: 0;
   min-height: 0;
-  aspect-ratio: var(--tile-aspect, auto);
+  aspect-ratio: var(--tile-aspect, 16 / 9);
   justify-self: center;
   align-self: center;
   border-color: var(--accent-color);
 }
-#stage.has-focused .tile.tile-focused video {
-  width: 100%;
-  height: 100%;
+#stage.has-focused .tile.tile-focused:not(:fullscreen) video {
+  width: 100vw;
+  height: 100vh;
+  max-width: 100%;
+  max-height: 100%;
   object-fit: contain;
 }
-#stage.has-focused .tile.tile-focused[data-fit="cover"] {
+#stage.has-focused .tile.tile-focused[data-fit="cover"]:not(:fullscreen) {
   width: 100% !important;
   height: 100% !important;
   aspect-ratio: auto !important;
 }
-#stage.has-focused .tile.tile-focused[data-fit="cover"] video {
+#stage.has-focused .tile.tile-focused[data-fit="cover"]:not(:fullscreen) video {
+  width: 100%;
+  height: 100%;
   object-fit: cover !important;
 }
-#stage.has-focused .tile:not(.tile-focused) {
+#stage.has-focused .tile:not(.tile-focused):not(:fullscreen) {
   height: 120px !important;
   width: auto !important;
+  min-width: min(180px, 100%);
   max-width: 100% !important;
   aspect-ratio: var(--tile-aspect, 16 / 9) !important;
   justify-self: center;
   cursor: pointer;
 }
-#stage.has-focused .tile:not(.tile-focused) video {
+#stage.has-focused .tile:not(.tile-focused):not(:fullscreen) video {
+  width: 100%;
+  height: 100%;
   object-fit: contain !important;
 }
-#stage.has-focused .tile:not(.tile-focused) .tile-volume,
-#stage.has-focused .tile:not(.tile-focused) .tile-pip,
-#stage.has-focused .tile:not(.tile-focused) .tile-fit {
+#stage.has-focused .tile:not(.tile-focused):not(:fullscreen) .tile-volume,
+#stage.has-focused .tile:not(.tile-focused):not(:fullscreen) .tile-pip,
+#stage.has-focused .tile:not(.tile-focused):not(:fullscreen) .tile-fit {
   display: none;
 }
-.tile:fullscreen {
+#stage .tile:fullscreen {
   width: 100% !important;
   height: 100% !important;
   max-width: none !important;
@@ -811,18 +827,23 @@ footer.app-bar {
   border-radius: 0 !important;
   aspect-ratio: auto !important;
   background: #000 !important;
+  cursor: auto !important;
 }
-.tile:fullscreen video {
+#stage .tile:fullscreen video {
   width: 100% !important;
   height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
   object-fit: contain !important;
 }
-.tile:fullscreen[data-fit="cover"] video {
+#stage .tile:fullscreen[data-fit="cover"] video {
   object-fit: cover !important;
 }
 .tile video {
-  width: 100%;
-  height: 100%;
+  width: 100vw;
+  height: 100vh;
+  max-width: 100%;
+  max-height: 100%;
   object-fit: contain;
   display: block;
 }
@@ -831,6 +852,10 @@ footer.app-bar {
   z-index: 3;
   left: 8px;
   bottom: 8px;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 3px 8px;
   border-radius: 4px;
   background: rgba(9, 9, 11, 0.75);
@@ -884,6 +909,9 @@ footer.app-bar {
   right: 8px;
   z-index: 3;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: calc(100% - 16px);
   align-items: center;
   gap: 4px;
   padding: 4px 6px;
