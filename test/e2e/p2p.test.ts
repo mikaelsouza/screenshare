@@ -1025,9 +1025,11 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
   });
 
   await it("hugs multi-stream tile aspect ratio, distinguishes fit/fullscreen icons, and keeps controls in unfocused fullscreen", async () => {
-    await sharer.click("#share");
-    await viewer.click("#share");
+    const hasNonEmptyPaths = (paths: ReadonlyArray<string | null>): boolean =>
+      paths.length > 0 && paths.every((d) => typeof d === "string" && d.trim().length > 0);
     try {
+      await sharer.click("#share");
+      await viewer.click("#share");
       await waitFor(
         viewer2,
         () => {
@@ -1079,6 +1081,8 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
           Math.abs(item.aspect - 16 / 9) < 0.05,
           `expected grid tile aspect ~16/9, got ${String(item.aspect)} (${String(item.width)}x${String(item.height)})`,
         );
+        assert.ok(hasNonEmptyPaths(item.fitPaths), "fit icon SVG path must be non-empty");
+        assert.ok(hasNonEmptyPaths(item.fsPaths), "fullscreen icon SVG path must be non-empty");
         assert.notDeepEqual(item.fitPaths, item.fsPaths, "fit icon must be distinct from fullscreen icon");
       }
 
@@ -1097,6 +1101,8 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
           fsPaths: [...tile.querySelectorAll(".tile-fullscreen svg path")].map((p) => p.getAttribute("d")),
         };
       });
+      assert.ok(hasNonEmptyPaths(activeFitCompare.fitPaths), "active fit icon SVG path must be non-empty");
+      assert.ok(hasNonEmptyPaths(activeFitCompare.fsPaths), "fullscreen icon SVG path must be non-empty");
       assert.notDeepEqual(activeFitCompare.fitPaths, activeFitCompare.fsPaths, "active fit icon must remain distinct from fullscreen icon");
       await firstTile.locator(".tile-fit").click();
 
@@ -1116,6 +1122,7 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
           t2Focused: t2.classList.contains("tile-focused"),
           t1Aspect: t1Rect.height > 0 ? t1Rect.width / t1Rect.height : 0,
           t2Height: Math.round(t2.getBoundingClientRect().height),
+          t2FocusTitle: t2.querySelector(".tile-focus")?.getAttribute("title") ?? "",
           stageGridAutoRows: getComputedStyle(stage).gridAutoRows,
           scrollY: document.documentElement.scrollHeight > window.innerHeight,
           volDisplay: vol ? getComputedStyle(vol).display : null,
@@ -1127,6 +1134,7 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
       assert.equal(focusedThumb.stageGridAutoRows, "auto");
       assert.ok(Math.abs(focusedThumb.t1Aspect - 16 / 9) < 0.05, `expected focused tile ~16/9, got ${String(focusedThumb.t1Aspect)}`);
       assert.equal(focusedThumb.t2Height, 120);
+      assert.ok(focusedThumb.t2FocusTitle.includes("double-click"), "grid/thumbnail focus button should keep double-click hint");
       assert.equal(focusedThumb.scrollY, false);
       assert.equal(focusedThumb.volDisplay, "none");
       assert.equal(focusedThumb.fitDisplay, "none");
@@ -1138,9 +1146,11 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
         viewer2,
         () => {
           const all = [...document.querySelectorAll(".tile:has(.tile-fullscreen)")];
-          return Boolean(all[1] && document.fullscreenElement === all[1]);
+          const t2 = all[1];
+          const title = t2?.querySelector(".tile-focus")?.getAttribute("title") ?? "";
+          return Boolean(t2 && document.fullscreenElement === t2 && title.startsWith("Focus ") && !title.includes("double-click"));
         },
-        { label: "second tile to enter fullscreen", timeout: 10_000 },
+        { label: "second tile to enter fullscreen and sync controls", interval: 100, timeout: 10_000 },
       );
 
       const fsState = await viewer2.evaluate(() => {
@@ -1152,6 +1162,7 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
         const vol = t2.querySelector(".tile-volume");
         const fit = t2.querySelector(".tile-fit");
         const pip = t2.querySelector(".tile-pip");
+        const focusBtn = t2.querySelector(".tile-focus");
         return {
           width: Math.round(rect.width),
           height: Math.round(rect.height),
@@ -1159,6 +1170,8 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
           innerHeight: window.innerHeight,
           aspectRatio: cs.aspectRatio,
           cursor: cs.cursor,
+          focusTitle: focusBtn?.getAttribute("title") ?? "",
+          focusAriaLabel: focusBtn?.getAttribute("aria-label") ?? "",
           volDisplay: vol ? getComputedStyle(vol).display : null,
           fitDisplay: fit ? getComputedStyle(fit).display : null,
           pipDisplay: pip ? getComputedStyle(pip).display : null,
@@ -1168,6 +1181,8 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
       assert.equal(fsState.height, fsState.innerHeight);
       assert.equal(fsState.aspectRatio, "auto");
       assert.equal(fsState.cursor, "auto");
+      assert.ok(fsState.focusTitle.startsWith("Focus ") && !fsState.focusTitle.includes("double-click"), `unexpected focus title in fullscreen: ${fsState.focusTitle}`);
+      assert.ok(fsState.focusAriaLabel.startsWith("Focus ") && !fsState.focusAriaLabel.includes("double-click"), `unexpected focus aria-label in fullscreen: ${fsState.focusAriaLabel}`);
       assert.notEqual(fsState.volDisplay, "none");
       assert.notEqual(fsState.fitDisplay, "none");
       if (fsState.pipDisplay !== null) assert.notEqual(fsState.pipDisplay, "none");

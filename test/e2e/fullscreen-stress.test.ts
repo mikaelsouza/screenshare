@@ -14,6 +14,7 @@ import {
 declare global {
   interface Window {
     __resizeCapture?: (w: number, h: number) => void;
+    __disposeCapture?: () => void;
   }
 }
 
@@ -44,6 +45,7 @@ const installResizableCapture = (arg: CaptureInitArg): void => {
   let targetH = arg.initH;
   let activeCanvas: HTMLCanvasElement | null = null;
   let redrawNow: (() => void) | null = null;
+  let activeDispose: (() => void) | null = null;
 
   window.__resizeCapture = (w: number, h: number): void => {
     targetW = w;
@@ -55,7 +57,12 @@ const installResizableCapture = (arg: CaptureInitArg): void => {
     }
   };
 
+  window.__disposeCapture = (): void => {
+    activeDispose?.();
+  };
+
   navigator.mediaDevices.getDisplayMedia = (options?: DisplayMediaStreamOptions): Promise<MediaStream> => {
+    activeDispose?.();
     window.__gdmOpts.push(JSON.parse(JSON.stringify(options ?? {})) as DisplayMediaStreamOptions);
     const canvas = document.createElement("canvas");
     canvas.width = targetW;
@@ -105,12 +112,28 @@ const installResizableCapture = (arg: CaptureInitArg): void => {
     osc.connect(dest);
     osc.start();
     for (const track of dest.stream.getAudioTracks()) stream.addTrack(track);
-    for (const track of stream.getTracks()) {
-      track.addEventListener("ended", () => {
-        window.clearInterval(timer);
-        if (activeCanvas === canvas) activeCanvas = null;
-      });
-    }
+
+    let disposed = false;
+    const dispose = (): void => {
+      if (disposed) return;
+      disposed = true;
+      window.clearInterval(timer);
+      try {
+        osc.stop();
+      } catch {
+        /* already stopped */
+      }
+      try {
+        osc.disconnect();
+      } catch {
+        /* already disconnected */
+      }
+      void audioCtx.close().catch(() => {});
+      if (activeCanvas === canvas) activeCanvas = null;
+      if (redrawNow === draw) redrawNow = null;
+      if (activeDispose === dispose) activeDispose = null;
+    };
+    activeDispose = dispose;
     (window.__gdmStreams ??= []).push(stream);
     return Promise.resolve(stream);
   };
@@ -133,9 +156,12 @@ async function createPeerPage(
   if (!browser) throw new Error("Browser not initialized");
   const ctx = await browser.newContext({ viewport });
   contexts.push(ctx);
-  await ctx.addInitScript(INSTRUMENT);
   if (captureSpec) {
-    await ctx.addInitScript(installResizableCapture, captureSpec);
+    await ctx.addInitScript({
+      content: `(${INSTRUMENT.toString()})();(${installResizableCapture.toString()})(${JSON.stringify(captureSpec)});`,
+    });
+  } else {
+    await ctx.addInitScript(INSTRUMENT);
   }
   const page = await ctx.newPage();
   attachListeners(name, page);
@@ -289,27 +315,33 @@ async function cleanupRoomState(): Promise<void> {
     .catch(() => {});
   await viewer.setViewportSize({ width: 1280, height: 800 }).catch(() => {});
 
-  for (const p of [peerA, peerB, peerC, viewer]) {
-    const isSharing = await p.evaluate(() => document.getElementById("share")?.textContent === "Stop sharing").catch(() => false);
-    if (isSharing) await p.click("#share").catch(() => {});
-  }
-  for (const [label, p] of [
-    ["peerA", peerA],
-    ["peerB", peerB],
-    ["peerC", peerC],
-    ["viewer", viewer],
-  ] as const) {
+  try {
+    for (const p of [peerA, peerB, peerC, viewer]) {
+      const isSharing = await p.evaluate(() => document.getElementById("share")?.textContent === "Stop sharing").catch(() => false);
+      if (isSharing) await p.click("#share").catch(() => {});
+    }
+    for (const [label, p] of [
+      ["peerA", peerA],
+      ["peerB", peerB],
+      ["peerC", peerC],
+      ["viewer", viewer],
+    ] as const) {
+      await waitFor(
+        p,
+        () => window.__pcs.every((pc) => pc.connectionState === "closed"),
+        { label: `${label} peer connections to close cleanly`, timeout: 20_000 },
+      );
+    }
     await waitFor(
-      p,
-      () => window.__pcs.every((pc) => pc.connectionState === "closed"),
-      { label: `${label} peer connections to close cleanly`, timeout: 20_000 },
+      viewer,
+      () => document.querySelectorAll(".tile").length === 0,
+      { label: "viewer tiles to clear after stop", timeout: 10_000 },
     );
+  } finally {
+    for (const p of [peerA, peerB, peerC, viewer]) {
+      await p.evaluate(() => window.__disposeCapture?.()).catch(() => {});
+    }
   }
-  await waitFor(
-    viewer,
-    () => document.querySelectorAll(".tile").length === 0,
-    { label: "viewer tiles to clear after stop", timeout: 10_000 },
-  );
 }
 
 await describe("fullscreen & multi-stream stress tests in real Chrome", { concurrency: 1 }, async () => {
@@ -926,19 +958,17 @@ await describe("fullscreen & multi-stream stress tests in real Chrome", { concur
         "[stress] exit fullscreen with cover fit left ON:",
         JSON.stringify({ peerA: cA?.tileRect, peerB_with_cover: cB?.tileRect, peerC: cC?.tileRect }),
       );
-      if (cA && cB && cC) {
-        const aspectB = cB.tileRect.width / cB.tileRect.height;
-        assert.ok(
-          Math.abs(cB.tileRect.height - cA.tileRect.height) < 4 && Math.abs(aspectB - 16 / 9) < 0.08,
-          `exiting fullscreen with cover fit left on distorted peerB grid tile: ${Math.round(cB.tileRect.width)}x${Math.round(cB.tileRect.height)} vs peerA=${Math.round(cA.tileRect.width)}x${Math.round(cA.tileRect.height)}`,
-        );
-      }
+      assert.ok(cA && cB && cC, "expected peerA, peerB, and peerC tiles after exiting fullscreen");
+      assert.equal(cB.fit, "cover", "expected peerB data-fit to remain cover after exiting fullscreen");
+      const aspectB = cB.tileRect.width / cB.tileRect.height;
+      assert.ok(
+        Math.abs(cB.tileRect.height - cA.tileRect.height) < 4 && Math.abs(aspectB - 16 / 9) < 0.08,
+        `exiting fullscreen with cover fit left on distorted peerB grid tile: ${Math.round(cB.tileRect.width)}x${Math.round(cB.tileRect.height)} vs peerA=${Math.round(cA.tileRect.width)}x${Math.round(cA.tileRect.height)}`,
+      );
 
       // Reset cover fit and rapidly hammer controls across tiles.
-      if (cB?.fit === "cover") {
-        await tileB.hover();
-        await tileB.locator(".tile-fit").click();
-      }
+      await tileB.hover();
+      await tileB.locator(".tile-fit").click();
       for (const target of [tileA, tileB]) {
         await target.hover();
         await target.locator(".tile-focus").click();

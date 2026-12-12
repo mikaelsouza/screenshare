@@ -398,9 +398,10 @@ export class TileView {
     c.fitBtn.setAttribute("aria-label", c.fitBtn.title);
     c.fitBtn.setAttribute("aria-pressed", String(isCover));
 
+    const isFs = document.fullscreenElement === c.wrap;
     const isFocused = this.ctrl.focusedPeerId === peerId;
     setButtonIcon(c.focusBtn, isFocused ? "unfocus" : "focus");
-    c.focusBtn.title = isFocused ? `Unfocus ${name}` : `Focus ${name} (double-click also focuses)`;
+    c.focusBtn.title = isFocused ? `Unfocus ${name}` : isFs ? `Focus ${name}` : `Focus ${name} (double-click also focuses)`;
     c.focusBtn.setAttribute("aria-label", c.focusBtn.title);
     c.focusBtn.setAttribute("aria-pressed", String(isFocused));
     c.focusBtn.hidden = this.ctrl.visibleTileCount() < 2;
@@ -419,7 +420,6 @@ export class TileView {
     c.statsBtn.setAttribute("aria-label", c.statsBtn.title);
     c.statsBtn.setAttribute("aria-pressed", String(isStats));
 
-    const isFs = document.fullscreenElement === c.wrap;
     setButtonIcon(c.fullscreenBtn, isFs ? "exitFullscreen" : "fullscreen");
     c.fullscreenBtn.title = isFs ? `Exit full screen for ${name}` : `Full screen ${name}`;
     c.fullscreenBtn.setAttribute("aria-label", c.fullscreenBtn.title);
