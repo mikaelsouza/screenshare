@@ -448,7 +448,10 @@ export class RoomDO extends DurableObject<Env> {
     const isResume = clientMsg.resume === true && admission.returning;
     const supersededSocket = superseded[0];
     const replacesId = supersededSocket?.att.id ?? admission.memberTicket?.id;
-    const promo = await resolveAndApplyJoinPromotion(this.ctx.storage, admission, supersededSocket, replacesId);
+    const hasOtherActiveHost = activeOthers.some((p) => p.att.host === true && !superseded.includes(p));
+    const promo = await resolveAndApplyJoinPromotion(
+      this.ctx.storage, admission, supersededSocket, replacesId, hasOtherActiveHost,
+    );
     const prevPeerState = supersededSocket
       ? { sharing: supersededSocket.att.sharing, name: supersededSocket.att.name, host: supersededSocket.att.host === true }
       : undefined;

@@ -124,12 +124,22 @@ function handleInPlaceResume(
   actions.setStatus(session.connectedRoomStatusText(code), "info");
 }
 
+const VIEWER_REJOIN_COOLDOWN_MS = 15_000;
+const MAX_VIEWER_REJOIN_ATTEMPTS = 2;
+
+interface FreshWelcomeHooks {
+  preserveSessionUi: boolean;
+  onLinkConnected: () => void;
+  onViewerLinkFailed: () => void;
+}
+
 function handleFreshWelcome(
   ctx: RoomWiringContext,
   code: string,
   selfIdFromServer: PeerId,
   peers: PeerInfo[],
   room: RoomInfo,
+  hooks: FreshWelcomeHooks,
 ): void {
   const { session, tileCtrl, popovers } = ctx.controllers;
   const { tileView, health, chat } = ctx.views;
@@ -138,9 +148,18 @@ function handleFreshWelcome(
   health.clearAll();
   tileCtrl.clearOutboundStats();
   session.members.clear();
-  tileCtrl.clearListening();
-  popovers.resetRoom();
-  chat.onFreshWelcome();
+  if (hooks.preserveSessionUi) {
+    const keepIds = new Set(peers.map((p) => p.id));
+    keepIds.delete(selfIdFromServer);
+    tileCtrl.pruneListening(keepIds);
+    for (const id of [...popovers.unreadPeerIds]) {
+      if (!keepIds.has(id)) popovers.removeUnread(id);
+    }
+  } else {
+    tileCtrl.clearListening();
+    popovers.resetRoom();
+    chat.onFreshWelcome();
+  }
   session.selfId = null;
 
   for (const id of tileView.videoPeerIds()) {
@@ -176,11 +195,13 @@ function handleFreshWelcome(
       },
       onRemoteStreamGone: (peerId) => tileView.removeTile(peerId),
       onConnectionState: (peerId, connState) => {
+        if (connState === "connected") hooks.onLinkConnected();
         if ((connState === "failed" || connState === "closed") && state.peerLeftTimers.has(peerId)) {
           actions.teardownPeer(peerId);
         }
         if (connState === "failed") console.warn(`[main] connection to ${peerId} failed`);
       },
+      onViewerLinkFailed: () => hooks.onViewerLinkFailed(),
     },
   );
   state.setMesh(newMesh);
@@ -216,15 +237,67 @@ export function buildSignalingHandlers(
   const { state, actions } = ctx;
   let hasWelcomed = false;
   let pendingKickRotationName: string | null = null;
+  let inWelcome = false;
+  let viewerRecoveryPending = false;
+  let viewerRejoinAttempts = 0;
+  let lastViewerRejoinAt: number | null = null;
+  let viewerRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
   const isStale = (): boolean => activeGen !== session.joinGeneration;
+  const clearViewerRecoveryTimer = (): void => {
+    if (viewerRecoveryTimer !== null) {
+      clearTimeout(viewerRecoveryTimer);
+      viewerRecoveryTimer = null;
+    }
+  };
+  const syncViewerRecoveryBudget = (): void => {
+    if (state.getMesh()?.allSharingPeersConnected() === true) {
+      viewerRejoinAttempts = 0;
+      clearViewerRecoveryTimer();
+    }
+  };
+  const requestViewerRecovery = (): void => {
+    if (isStale() || state.getCapture() !== null) return;
+    if (inWelcome) { queueMicrotask(() => requestViewerRecovery()); return; }
+    const client = state.getClient();
+    if (!client?.isReady || viewerRejoinAttempts >= MAX_VIEWER_REJOIN_ATTEMPTS) return;
+    const now = Date.now();
+    const elapsed =
+      lastViewerRejoinAt === null || now < lastViewerRejoinAt
+        ? VIEWER_REJOIN_COOLDOWN_MS
+        : now - lastViewerRejoinAt;
+    if (elapsed < VIEWER_REJOIN_COOLDOWN_MS) {
+      if (viewerRecoveryTimer === null) {
+        viewerRecoveryTimer = setTimeout(() => {
+          viewerRecoveryTimer = null;
+          if (isStale() || state.getCapture() !== null || state.getMesh()?.hasUnhealthyViewerLink() !== true) return;
+          requestViewerRecovery();
+        }, VIEWER_REJOIN_COOLDOWN_MS - elapsed);
+      }
+      return;
+    }
+    clearViewerRecoveryTimer();
+    viewerRecoveryPending = true;
+    if (!client.reconnectFresh()) {
+      viewerRecoveryPending = false;
+      return;
+    }
+    viewerRejoinAttempts += 1;
+    lastViewerRejoinAt = now;
+  };
 
   return {
+    onDispose: () => {
+      clearViewerRecoveryTimer();
+      viewerRecoveryPending = false;
+    },
+
     onStatus: (status) => {
       if (isStale()) return;
       session.clearTransientNoticeState();
       if (status === "open") {
         actions.setStatus(`In room ${code}`, "info");
       } else {
+        if (status === "closed") viewerRecoveryPending = false;
         pendingKickRotationName = null;
         session.clearPendingKicks();
         actions.setStatus(`Connection ${status}…`, "warn");
@@ -254,10 +327,23 @@ export function buildSignalingHandlers(
       invite.hideIfRevealed();
 
       const currentMesh = state.getMesh();
-      if (currentMesh !== null && session.selfId !== null && session.selfId === selfIdFromServer) {
-        handleInPlaceResume(ctx, code, selfIdFromServer, peers, room, currentMesh);
-      } else {
-        handleFreshWelcome(ctx, code, selfIdFromServer, peers, room);
+      const preserveSessionUi = viewerRecoveryPending && currentMesh !== null;
+      viewerRecoveryPending = false;
+      inWelcome = true;
+      try {
+        if (currentMesh !== null && session.selfId !== null && session.selfId === selfIdFromServer) {
+          handleInPlaceResume(ctx, code, selfIdFromServer, peers, room, currentMesh);
+          syncViewerRecoveryBudget();
+        } else {
+          clearViewerRecoveryTimer();
+          handleFreshWelcome(ctx, code, selfIdFromServer, peers, room, {
+            preserveSessionUi,
+            onLinkConnected: syncViewerRecoveryBudget,
+            onViewerLinkFailed: requestViewerRecovery,
+          });
+        }
+      } finally {
+        inWelcome = false;
       }
       recentRooms.recordJoin({
         code,
@@ -300,6 +386,7 @@ export function buildSignalingHandlers(
         } else {
           activeMesh.addMember(peer.id, peer.sharing);
         }
+        syncViewerRecoveryBudget();
       }
       popovers.recordArrival(
         { id: peer.id, name: peer.name },
@@ -320,13 +407,14 @@ export function buildSignalingHandlers(
       popovers.removeUnread(id);
       if (kicked || !state.getMesh()?.hasConnectedLink(id)) {
         actions.teardownPeer(id);
+        syncViewerRecoveryBudget();
         return;
       }
       const prev = state.peerLeftTimers.get(id);
       if (prev) clearTimeout(prev);
       state.peerLeftTimers.set(
         id,
-        setTimeout(() => actions.teardownPeer(id), RECONNECT_GRACE_MS),
+        setTimeout(() => { actions.teardownPeer(id); syncViewerRecoveryBudget(); }, RECONNECT_GRACE_MS),
       );
     },
 
@@ -346,6 +434,7 @@ export function buildSignalingHandlers(
       const m = session.members.get(id);
       if (m) m.sharing = sharing;
       state.getMesh()?.setMemberSharing(id, sharing);
+      if (!sharing) syncViewerRecoveryBudget();
       actions.renderRoster();
     },
 
@@ -409,6 +498,8 @@ export function buildSignalingHandlers(
       const activeClient = state.getClient();
       const classified = session.classifyError(code, codeErr, message, Boolean(activeClient?.isFatal));
       if (classified.severity === "fatal") {
+        clearViewerRecoveryTimer();
+        viewerRecoveryPending = false;
         const lastHostToken = getLastPresentedHostToken();
         void actions.stopSharing();
         const removedRecent = recentRooms.handleFatalError(code, codeErr, lastHostToken);

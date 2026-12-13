@@ -210,4 +210,22 @@ describe("TileController", () => {
     ctrl.resetAll();
     expect(ctrl.markStreamWired(stream)).toBe(true);
   });
+
+  it("pruneListening retains surviving peers and SELF_TILE while removing departed peers", () => {
+    const ctrl = new TileController();
+    ctrl.setName(SELF_TILE, "You");
+    ctrl.setName("p1", "Alice");
+    ctrl.setName("p2", "Bob");
+    ctrl.setVolumeFromSlider("p1", 150);
+    ctrl.setVolumeFromSlider("p2", 60);
+    ctrl.toggleMute("p2");
+
+    ctrl.pruneListening(new Set(["p1"]));
+
+    expect(ctrl.getName(SELF_TILE, "fallback")).toBe("You");
+    expect(ctrl.getName("p1", "fallback")).toBe("Alice");
+    expect(ctrl.listeningFor("p1")).toEqual({ volume: 1.5, muted: false });
+    expect(ctrl.getName("p2", "fallback")).toBe("fallback");
+    expect(ctrl.listeningFor("p2")).toEqual({ volume: 1, muted: false });
+  });
 });

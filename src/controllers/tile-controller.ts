@@ -244,6 +244,15 @@ export class TileController {
     this.listeningMap.clear();
   }
 
+  pruneListening(keepIds: ReadonlySet<PeerId>): void {
+    for (const id of [...this.listeningMap.keys()]) {
+      if (!keepIds.has(id)) {
+        this.listeningMap.delete(id);
+        this.peerNames.delete(id);
+      }
+    }
+  }
+
   resetAll(): void {
     this.registeredTiles.clear();
     this.resetWiredStreams();

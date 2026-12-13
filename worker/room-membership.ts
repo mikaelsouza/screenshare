@@ -216,13 +216,23 @@ export async function resolveAndApplyJoinPromotion(
   admission: Extract<AdmissionDecision, { ok: true }>,
   supersededSocket: JoinedSocket | undefined,
   replacesId: string | undefined,
+  hasOtherActiveHost = false,
 ): Promise<JoinPromotionOutcome> {
-  const rawPromoted = await storage.get<unknown>(PROMOTED_HOST_KEY);
+  const [rawPromoted, activeHostId] = await Promise.all([
+    storage.get<unknown>(PROMOTED_HOST_KEY),
+    storage.get<string>(ACTIVE_HOST_ID_KEY),
+  ]);
   const promotedParsed = PromotedHostSchema.safeParse(rawPromoted);
+  const returningActiveHost =
+    admission.returning &&
+    !hasOtherActiveHost &&
+    replacesId !== undefined &&
+    activeHostId !== undefined &&
+    replacesId === activeHostId;
   const promo = evaluateJoinPromotion({
     admissionIsHost: admission.isHost,
     admissionReturning: admission.returning,
-    supersededWasHost: supersededSocket?.att.host === true,
+    supersededWasHost: supersededSocket?.att.host === true || returningActiveHost,
     replacesId,
     hasRawPromoted: rawPromoted !== undefined,
     promoted: promotedParsed.success ? promotedParsed.data : null,

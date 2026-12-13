@@ -1592,6 +1592,118 @@ describe("SignalingClient mutation & edge-case coverage", () => {
     });
     c3.close();
   });
+
+  it("reconnectFresh sends rejoinToken-only join, keeps retiringWs open until welcome, falls back safely on refusal without resurrecting closed clients, and fires onDispose on close()", () => {
+    // 1. Guards: false before ready, false without rejoinToken
+    const onDispose = vi.fn();
+    const h = { ...handlers(), onDispose };
+    let tokens: { password?: string; hostToken?: string; rejoinToken?: string } = {
+      password: "PASS",
+      hostToken: "HOST",
+    };
+    const c = new SignalingClient("ABCDEFGH", "alice", h, () => tokens);
+    expect(c.reconnectFresh()).toBe(false);
+    c.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
+    expect(c.reconnectFresh()).toBe(false);
+    ws1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    // Still false when neither pendingRejoinToken nor tokens().rejoinToken is available
+    expect(c.reconnectFresh()).toBe(false);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    // 2. With rejoinToken, reconnectFresh omits resume/hostToken/password/sharing and keeps ws1 open until ws2 welcomes
+    tokens = { password: "PASS", hostToken: "HOST", rejoinToken: "rtok-1" };
+    expect(c.reconnectFresh()).toBe(true);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(ws1.readyState).toBe(FakeWebSocket.OPEN);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice",
+      rejoinToken: "rtok-1",
+    });
+    ws2.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p2", peers: [], rejoinToken: "rtok-2" }) });
+    expect(ws1.readyState).toBe(FakeWebSocket.CLOSED);
+
+    // 3. Refused freshJoin (bad-password error) falls back to resume:true with hostToken/password without calling onError
+    tokens = { password: "PASS", hostToken: "HOST", rejoinToken: "rtok-2" };
+    expect(c.reconnectFresh()).toBe(true);
+    const ws3 = FakeWebSocket.instances[2]!;
+    ws3.open();
+    ws3.onmessage?.({ data: JSON.stringify({ t: "error", code: "bad-password", message: "expired ticket" }) });
+    expect(h.onError).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances).toHaveLength(4);
+    const ws4 = FakeWebSocket.instances[3]!;
+    ws4.open();
+    expect(JSON.parse(ws4.sent[0]!)).toMatchObject({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice",
+      password: "PASS",
+      hostToken: "HOST",
+      rejoinToken: "rtok-2",
+      resume: true,
+    });
+    ws4.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p2", peers: [], rejoinToken: "rtok-3" }) });
+
+    // 4. Refused freshJoin via 1008 policy close falls back to resume:true; session-replaced error does NOT fall back
+    tokens = { password: "PASS", hostToken: "HOST", rejoinToken: "rtok-3" };
+    expect(c.reconnectFresh()).toBe(true);
+    const ws5 = FakeWebSocket.instances[4]!;
+    ws5.open();
+    ws5.serverClose(1008, "Invalid ticket");
+    expect(FakeWebSocket.instances).toHaveLength(6);
+    const ws6 = FakeWebSocket.instances[5]!;
+    ws6.open();
+    expect(JSON.parse(ws6.sent[0]!)).toMatchObject({ t: "join", resume: true, hostToken: "HOST" });
+    ws6.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p2", peers: [], rejoinToken: "rtok-4" }) });
+
+    // 5. Closing inside onStatus("closed") during error or 1008 fallback does NOT resurrect the client
+    tokens = { password: "PASS", hostToken: "HOST", rejoinToken: "rtok-4" };
+    expect(c.reconnectFresh()).toBe(true);
+    const ws7 = FakeWebSocket.instances[6]!;
+    ws7.open();
+    h.onStatus.mockImplementationOnce((s) => {
+      if (s === "closed") c.close();
+    });
+    ws7.onmessage?.({ data: JSON.stringify({ t: "error", code: "bad-password", message: "expired" }) });
+    expect(FakeWebSocket.instances).toHaveLength(7);
+    expect(onDispose).toHaveBeenCalledTimes(1);
+
+    // Same guard for 1008 close fallback
+    c.connect();
+    const ws8 = FakeWebSocket.instances[7]!;
+    ws8.open();
+    ws8.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p3", peers: [], rejoinToken: "rtok-5" }) });
+    tokens = { password: "PASS", hostToken: "HOST", rejoinToken: "rtok-5" };
+    expect(c.reconnectFresh()).toBe(true);
+    const ws9 = FakeWebSocket.instances[8]!;
+    ws9.open();
+    h.onStatus.mockImplementationOnce((s) => {
+      if (s === "closed") c.close();
+    });
+    ws9.serverClose(1008, "Invalid");
+    expect(FakeWebSocket.instances).toHaveLength(9);
+    expect(onDispose).toHaveBeenCalledTimes(2);
+
+    // 6. Fatal session-replaced error during freshJoin is NOT swallowed by fallback
+    c.connect();
+    const ws10 = FakeWebSocket.instances[9]!;
+    ws10.open();
+    ws10.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p4", peers: [], rejoinToken: "rtok-6" }) });
+    tokens = { password: "PASS", hostToken: "HOST", rejoinToken: "rtok-6" };
+    expect(c.reconnectFresh()).toBe(true);
+    const ws11 = FakeWebSocket.instances[10]!;
+    ws11.open();
+    ws11.onmessage?.({ data: JSON.stringify({ t: "error", code: "session-replaced", message: "Replaced" }) });
+    expect(c.isFatal).toBe(true);
+    expect(h.onError).toHaveBeenCalledWith("session-replaced", "Replaced");
+    expect(FakeWebSocket.instances).toHaveLength(11);
+    expect(c.reconnectFresh()).toBe(false);
+  });
 });
 
 

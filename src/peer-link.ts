@@ -1,9 +1,8 @@
 import type { IceCandidateInit, PeerId, SignalData } from "@shared/protocol";
 import type { CaptureResult } from "./capture";
 import {
-  type ControlMessage, ControlRateLimiter, isIncompatibleSdpError, LinkStallWatchdog,
-  type MeshCallbacks, type MeshOptions, mungeSdp, parseSdpSessionId, PendingIceBuffer,
-  sdpHasDataChannel,
+  isIncompatibleSdpError, LinkStallWatchdog, type MeshCallbacks, type MeshOptions,
+  mungeSdp, parseSdpSessionId, PeerControlChannel, PendingIceBuffer,
 } from "./mesh-control";
 import {
   applyAudioEncoding, applyVideoEncoding, type CodecName, computeDynamicStartBitrateKbps,
@@ -17,6 +16,7 @@ export interface LinkBudgetHooks {
   isRemoteSharing: () => boolean;
   onRemoteClosed: () => void;
   onStalled: () => void;
+  onViewerFailed: () => void;
 }
 
 export class PeerLink {
@@ -38,13 +38,7 @@ export class PeerLink {
   /** Non-zero while attachCapture is awaiting initial sender setParameters calls. */
   private attachingCount = 0;
 
-  private control: RTCDataChannel | null = null;
-  private controlOrigin: "local" | "remote" | null = null;
-  private remoteWantsVideo = true;
-  /** What we last asked the far end for; flushed when the channel opens. */
-  private desiredView: boolean | null = null;
-  private readonly controlLimiter = new ControlRateLimiter();
-
+  private readonly controlChannel: PeerControlChannel;
   private videoTransceiver: RTCRtpTransceiver | null = null;
   private audioTransceiver: RTCRtpTransceiver | null = null;
   private isSending = false;
@@ -88,6 +82,16 @@ export class PeerLink {
     this.cb = cb;
     this.budget = budget;
     this.polite = selfId < peerId;
+    this.controlChannel = new PeerControlChannel({
+      peerId,
+      polite: this.polite,
+      isClosed: () => this.closed,
+      onRemoteClosed: () => this.budget.onRemoteClosed(),
+      onRemoteViewingChange: (want, changed) => {
+        void this.enqueueMedia(() => this.setSenderActive(want));
+        if (changed) this.budget.onRemoteViewingChange(want);
+      },
+    });
     this.watchdog = new LinkStallWatchdog({
       onRestartIce: () => this.restartIceForStall(),
       onOfferTimeout: () => this.retryUnansweredOffer(),
@@ -95,6 +99,9 @@ export class PeerLink {
         if (this.isClosed()) return;
         if (this.isSending) this.budget.onStalled();
         else this.retryUnansweredOffer();
+      },
+      onViewerFailed: () => {
+        if (!this.isClosed() && !this.isSending) this.budget.onViewerFailed();
       },
     });
     this.pc = new RTCPeerConnection({ iceServers: opts.iceServers, bundlePolicy: "max-bundle", rtcpMuxPolicy: "require" });
@@ -106,22 +113,19 @@ export class PeerLink {
     };
     this.pc.onconnectionstatechange = () => {
       // A network change (Wi-Fi to Ethernet, a VPN) can kill the path a link chose.
-      // The sharing side restarts ICE, which renegotiates through the usual offer
-      // path; left alone, the viewer's picture just froze until someone rejoined.
-      // Only the sender, so both sides do not restart into a glare.
+      // Only the active sharer restarts ICE via SDP offer; viewers wait briefly via
+      // LinkStallWatchdog and escalate to room-level recovery if the sharer never offers.
       if (this.pc.connectionState === "failed" && this.isSending) this.pc.restartIce();
       this.syncWatchdog();
       this.cb.onConnectionState(this.peerId, this.pc.connectionState);
     };
     this.pc.ontrack = (ev) => this.onTrack(ev);
-    this.pc.ondatachannel = (ev) => this.handleIncomingDataChannel(ev.channel);
+    this.pc.ondatachannel = (ev) => this.controlChannel.handleIncoming(ev.channel);
 
     // Exactly one side creates the control channel, or we'd get two.
     // Creating it also gives negotiation something to do, so the ICE connection
     // establishes immediately rather than waiting for someone to start sharing.
-    if (createsControl) {
-      this.bindControl(this.pc.createDataChannel("control", { ordered: true }), "local");
-    }
+    if (createsControl) this.controlChannel.openLocal(this.pc);
   }
 
   // ---- negotiation -------------------------------------------------------
@@ -209,12 +213,18 @@ export class PeerLink {
     this.retryOffer();
   }
 
+  rearmWatchdog(allowStall = false): void {
+    if (this.isClosed()) return;
+    this.watchdog.resetViewerRecovery(allowStall);
+    this.syncWatchdog();
+  }
+
   retryUnansweredOffer(): void {
     if (this.isClosed() || this.makingOffer || this.pc.signalingState !== "have-local-offer") return;
     if (this.isSending && this.pc.remoteDescription === null) { this.budget.onStalled(); return; }
     void this.enqueueSignal(async () => {
       if (this.isClosed() || this.makingOffer || this.pc.signalingState !== "have-local-offer") return;
-      this.offerPending = true;
+      this.offerPending = this.isSending;
       await this.rollbackLocalOffer();
       if (this.isSending) this.flushPendingOffer();
       else this.syncWatchdog();
@@ -296,6 +306,7 @@ export class PeerLink {
     try {
       const status = await this.setRemoteSdp(kind, sdp);
       if (status !== "ok") return status === "incompatible";
+      if (kind === "offer" && !this.isSending) this.watchdog.resetViewerRecovery();
       await this.finishRemoteSdp(kind);
       return false;
     } finally {
@@ -348,21 +359,18 @@ export class PeerLink {
 
   get connectionState(): RTCPeerConnectionState { return this.pc.connectionState; }
   get signalingState(): RTCSignalingState { return this.pc.signalingState; }
-  get isRemoteViewing(): boolean { return this.remoteWantsVideo; }
+  get hasRemoteDescription(): boolean { return this.pc.remoteDescription !== null; }
+  get isRemoteViewing(): boolean { return this.controlChannel.isRemoteViewing; }
   getRemoteSessionId(): string | null { return this.remoteSessionId; }
   isNegotiatingOffer(): boolean { return this.makingOffer; }
 
   hasControlChannel(): boolean {
-    return (
-      (this.control !== null && this.control.readyState !== "closed") ||
-      sdpHasDataChannel(this.pc.localDescription?.sdp ?? "") ||
-      sdpHasDataChannel(this.pc.remoteDescription?.sdp ?? "")
-    );
+    return this.controlChannel.hasChannel(this.pc.localDescription?.sdp ?? "", this.pc.remoteDescription?.sdp ?? "");
   }
 
   ensureControlChannel(): void {
     if (this.isClosed() || this.hasControlChannel()) return;
-    this.bindControl(this.pc.createDataChannel("control", { ordered: true }), "local");
+    this.controlChannel.openLocal(this.pc);
   }
 
   /**
@@ -378,7 +386,7 @@ export class PeerLink {
         await applyVideoEncoding(sender, preset, this.opts.degradation ?? DEFAULT_DEGRADATION_MODE);
         // applyVideoEncoding deliberately leaves `active` alone, so set it explicitly
         // in both directions rather than only pausing.
-        if (!this.isStale(gen)) await this.setSenderActive(this.remoteWantsVideo);
+        if (!this.isStale(gen)) await this.setSenderActive(this.controlChannel.isRemoteViewing);
       } catch (err) {
         if (!this.isStale(gen)) throw err;
       }
@@ -462,7 +470,7 @@ export class PeerLink {
       if (this.isStale(gen)) return;
       this.isSending = true;
       if (this.pc.connectionState === "failed") this.pc.restartIce();
-      await this.setSenderActive(this.remoteWantsVideo);
+      await this.setSenderActive(this.controlChannel.isRemoteViewing);
       if (this.isStale(gen)) return;
       this.syncCodecIfChanged();
       this.syncWatchdog();
@@ -530,63 +538,9 @@ export class PeerLink {
     });
   }
 
-  /**
-   * Tell the far end whether we're currently rendering their video.
-   *
-   * The request is remembered and flushed on channel open. Tiles below the fold
-   * fire their IntersectionObserver immediately on join, while the control channel
-   * is still "connecting" — dropping that first `want:false` left the far end
-   * uploading full-bitrate video for a tile the viewer never scrolls to, for the
-   * whole session.
-   */
+  /** Tell the far end whether we're currently rendering their video (flushed on channel open). */
   requestRemoteVideo(want: boolean): void {
-    this.desiredView = want;
-    this.flushViewRequest();
-  }
-
-  private flushViewRequest(): void {
-    if (this.desiredView === null || this.control?.readyState !== "open") return;
-    const msg: ControlMessage = { c: "view", want: this.desiredView };
-    try {
-      this.control.send(JSON.stringify(msg));
-    } catch (err) {
-      console.warn(`[mesh] could not send view state to ${this.peerId}`, err);
-    }
-  }
-
-  private detachControl(ch: RTCDataChannel | null): void {
-    if (!ch) return;
-    ch.onopen = null; ch.onmessage = null; ch.onclose = null;
-    ch.close();
-  }
-
-  private handleIncomingDataChannel(ch: RTCDataChannel): void {
-    // Only the one channel this app opens. Reject glare duplicates on the impolite side so both peers converge on one channel.
-    if (ch.label !== "control") { ch.close(); return; }
-    if (this.controlOrigin === "local" && !this.polite && this.control?.readyState !== "closed") { ch.close(); return; }
-    this.bindControl(ch, "remote");
-  }
-
-  private bindControl(ch: RTCDataChannel, origin: "local" | "remote"): void {
-    if (this.control && this.control !== ch) { this.controlLimiter.close(); this.detachControl(this.control); }
-    this.control = ch;
-    this.controlOrigin = origin;
-    let opened = ch.readyState === "open";
-    ch.onopen = () => { opened = true; this.flushViewRequest(); };
-    // The receiving side binds an already-open channel, so onopen will not fire.
-    if (opened) this.flushViewRequest();
-    ch.onclose = () => {
-      if (this.control !== ch || this.closed || !opened) return;
-      this.budget.onRemoteClosed();
-    };
-    ch.onmessage = (ev) => {
-      this.controlLimiter.handle(ev.data, (msg) => {
-        const prev = this.remoteWantsVideo;
-        this.remoteWantsVideo = msg.want;
-        void this.enqueueMedia(() => this.setSenderActive(msg.want));
-        if (prev !== msg.want) this.budget.onRemoteViewingChange(msg.want);
-      });
-    };
+    this.controlChannel.requestRemoteVideo(want);
   }
 
   /**
@@ -617,8 +571,7 @@ export class PeerLink {
     this.isSending = false;
     this.remoteStream = null;
     this.watchdog.close();
-    this.controlLimiter.close();
-    this.detachControl(this.control);
+    this.controlChannel.close();
     this.pc.onnegotiationneeded = null; this.pc.onicecandidate = null;
     this.pc.ontrack = null; this.pc.ondatachannel = null; this.pc.onconnectionstatechange = null;
     this.pc.close();
