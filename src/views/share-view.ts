@@ -1,4 +1,4 @@
-import { QUALITY_PRESETS, describeCaptureError, windowAudioSupport, type CaptureResult } from "../capture";
+import { QUALITY_PRESETS, describeCaptureError, stopCapture, windowAudioSupport, type CaptureResult } from "../capture";
 import type { InviteController } from "../controllers/invite-controller";
 import type { SessionController } from "../controllers/session-controller";
 import type { TileController } from "../controllers/tile-controller";
@@ -30,7 +30,8 @@ export interface ShareLifecycleContext {
 export class ShareLifecycle {
   private readonly ctx: ShareLifecycleContext;
   private activeCapture: CaptureResult | null = null;
-  private pending = false;
+  private startSeq = 0;
+  private activeStartGen: number | null = null;
   private stopPromise: Promise<void> | null = null;
   private forceStopGen = 0;
   private activeCaptureWarning: string | null = null;
@@ -44,7 +45,7 @@ export class ShareLifecycle {
   }
 
   get isPending(): boolean {
-    return this.pending;
+    return this.activeStartGen !== null;
   }
 
   toggleMuteAudio(): void {
@@ -54,20 +55,26 @@ export class ShareLifecycle {
   }
 
   async start(): Promise<void> {
-    if (!this.ctx.getMesh() || this.activeCapture || this.pending) return;
-    this.pending = true;
+    if (!this.ctx.getMesh() || this.activeCapture || this.activeStartGen !== null) return;
+    const myStartGen = ++this.startSeq;
+    this.activeStartGen = myStartGen;
     try {
-      await this.startInner();
+      await this.startInner(myStartGen);
     } finally {
-      this.pending = false;
+      if (this.activeStartGen === myStartGen) this.activeStartGen = null;
     }
   }
 
-  private isStaleShare(shareGen: number, forceGen: number): boolean {
-    return shareGen !== this.ctx.session.joinGeneration || forceGen !== this.forceStopGen || !this.ctx.getMesh();
+  private isStaleShare(shareGen: number, forceGen: number, startGen: number): boolean {
+    return (
+      shareGen !== this.ctx.session.joinGeneration ||
+      forceGen !== this.forceStopGen ||
+      startGen !== this.activeStartGen ||
+      !this.ctx.getMesh()
+    );
   }
 
-  private async startInner(): Promise<void> {
+  private async startInner(startGen: number): Promise<void> {
     const mesh = this.ctx.getMesh();
     if (!mesh) return;
     const shareGen = this.ctx.session.joinGeneration;
@@ -85,23 +92,35 @@ export class ShareLifecycle {
       if (!audio.supported && audio.reason) this.ctx.setStatus(audio.reason, "warn");
     }
 
-    const acquired = await this.acquireCapture(shareGen, forceGen);
+    const acquired = await this.acquireCapture(shareGen, forceGen, startGen);
     if (!acquired) return;
-    await this.attachCapture(acquired, shareGen, forceGen);
+    await this.attachCapture(acquired, shareGen, forceGen, startGen);
   }
 
-  private async acquireCapture(shareGen: number, forceGen: number): Promise<CaptureResult | null> {
+  private isOwnedByAnotherStart(startGen: number): boolean {
+    return this.activeCapture !== null || (this.activeStartGen !== null && this.activeStartGen !== startGen);
+  }
+
+  private async acquireCapture(
+    shareGen: number,
+    forceGen: number,
+    startGen: number,
+  ): Promise<CaptureResult | null> {
     try {
       const result = await this.ctx.captureController.start(QUALITY_PRESETS[currentPreset()]);
-      if (this.isStaleShare(shareGen, forceGen)) {
-        this.ctx.captureController.stop();
+      if (this.isStaleShare(shareGen, forceGen, startGen)) {
+        if (!this.isOwnedByAnotherStart(startGen)) {
+          this.ctx.captureController.stop();
+        } else if (typeof result.stream?.getTracks === "function") {
+          stopCapture(result);
+        }
         return null;
       }
       this.activeCapture = result;
       return result;
     } catch (err) {
       console.warn("[main] capture cancelled or failed", err);
-      if (this.isStaleShare(shareGen, forceGen)) {
+      if (this.isStaleShare(shareGen, forceGen, startGen)) {
         return null;
       }
       const message = describeCaptureError(err, this.ctx.captureController.kind);
@@ -113,10 +132,73 @@ export class ShareLifecycle {
     }
   }
 
-  private async attachCapture(cap: CaptureResult, shareGen: number, forceGen: number): Promise<void> {
+  private canCleanupMesh(mesh: Mesh): boolean {
+    return this.ctx.getMesh() === mesh && this.activeCapture === null;
+  }
+
+  private isMeshReplaced(mesh: Mesh): boolean {
+    const current = this.ctx.getMesh();
+    return current !== null && current !== mesh;
+  }
+
+  private isLiveOnSameSession(
+    cap: CaptureResult,
+    shareGen: number,
+    forceGen: number,
+    startGen: number,
+  ): boolean {
+    return (
+      this.stopPromise === null &&
+      !this.isStaleShare(shareGen, forceGen, startGen) &&
+      this.activeCapture === cap
+    );
+  }
+
+  private async cleanupStaleAttach(mesh: Mesh, cap: CaptureResult): Promise<void> {
+    if (this.activeCapture === cap) {
+      if (this.isMeshReplaced(mesh)) {
+        if (this.stopPromise) {
+          await this.stopPromise;
+        } else {
+          this.ctx.captureController.stop();
+          this.activeCapture = null;
+          this.activeCaptureWarning = null;
+          this.clearStoppedUi();
+        }
+      } else {
+        await this.stop();
+      }
+    } else if (this.canCleanupMesh(mesh)) {
+      await mesh.setCapture(null);
+      if (this.canCleanupMesh(mesh)) this.clearStoppedUi();
+    }
+  }
+
+  private clearActiveCaptureWarning(): void {
+    if (this.activeCaptureWarning === null) return;
+    if (this.ctx.ui.status.textContent === this.activeCaptureWarning) {
+      const code = this.ctx.session.lastJoinCode;
+      this.ctx.setStatus(code !== null ? this.ctx.session.connectedRoomStatusText(code) : "", "info");
+    }
+    this.activeCaptureWarning = null;
+  }
+
+  private finishAttachUi(): void {
+    this.clearActiveCaptureWarning();
+    syncMuteAudioButton(this.ctx.ui, this.activeCapture);
+    this.ctx.syncViewState();
+    this.ctx.renderRoster();
+  }
+
+  private async attachCapture(
+    cap: CaptureResult,
+    shareGen: number,
+    forceGen: number,
+    startGen: number,
+  ): Promise<void> {
     const mesh = this.ctx.getMesh();
-    if (!mesh || this.isStaleShare(shareGen, forceGen) || this.activeCapture !== cap) {
-      await this.stop();
+    if (!mesh || !this.isLiveOnSameSession(cap, shareGen, forceGen, startGen)) {
+      if (this.activeCapture === cap) await this.stop();
       return;
     }
     this.ctx.tileCtrl.setSelfPreviewHidden(false);
@@ -127,30 +209,24 @@ export class ShareLifecycle {
     try {
       await mesh.setCapture(cap);
     } catch (err) {
+      if (!this.isLiveOnSameSession(cap, shareGen, forceGen, startGen)) {
+        await this.cleanupStaleAttach(mesh, cap);
+        return;
+      }
+      if (this.isMeshReplaced(mesh)) {
+        this.finishAttachUi();
+        return;
+      }
       console.error("[main] failed to attach capture to peers", err);
       this.ctx.setStatus("Could not start sharing to peers. Screen capture stopped.", "error");
       await this.stop();
       return;
     }
-    if (this.isStaleShare(shareGen, forceGen) || this.activeCapture !== cap) {
-      if (this.activeCapture === cap) {
-        await this.stop();
-      } else {
-        await this.ctx.getMesh()?.setCapture(null);
-        this.clearStoppedUi();
-      }
+    if (!this.isLiveOnSameSession(cap, shareGen, forceGen, startGen)) {
+      await this.cleanupStaleAttach(mesh, cap);
       return;
     }
-    if (this.activeCaptureWarning !== null) {
-      if (this.ctx.ui.status.textContent === this.activeCaptureWarning) {
-        const code = this.ctx.session.lastJoinCode;
-        this.ctx.setStatus(code !== null ? this.ctx.session.connectedRoomStatusText(code) : "", "info");
-      }
-      this.activeCaptureWarning = null;
-    }
-    syncMuteAudioButton(this.ctx.ui, this.activeCapture);
-    this.ctx.syncViewState();
-    this.ctx.renderRoster();
+    this.finishAttachUi();
   }
 
   private clearStoppedUi(): void {
@@ -174,8 +250,9 @@ export class ShareLifecycle {
   }
 
   forceStop(): void {
-    if (!this.activeCapture && !this.pending) return;
+    if (!this.activeCapture && this.activeStartGen === null) return;
     this.forceStopGen++;
+    this.activeStartGen = null;
     this.stopPromise = null;
     this.ctx.captureController.stop();
     this.activeCapture = null;
@@ -194,6 +271,7 @@ export class ShareLifecycle {
       } finally {
         if (this.activeCapture === cap) {
           owned = true;
+          this.activeStartGen = null;
           this.ctx.captureController.stop();
           this.activeCapture = null;
           this.activeCaptureWarning = null;

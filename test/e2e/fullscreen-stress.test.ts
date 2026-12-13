@@ -1087,4 +1087,95 @@ await describe("fullscreen & multi-stream stress tests in real Chrome", { concur
       await cleanupRoomState();
     }
   });
+
+  await it("keeps 4 mixed-aspect grid tiles spacious with unclipped controls across chat-open desktop and mobile viewports", async () => {
+    await peerA.evaluate(() => window.__resizeCapture?.(1280, 720));
+    await peerB.evaluate(() => window.__resizeCapture?.(540, 960));
+    await peerC.evaluate(() => window.__resizeCapture?.(800, 600));
+    await viewer.evaluate(() => window.__resizeCapture?.(1280, 720));
+
+    try {
+      await peerA.click("#share");
+      await peerB.click("#share");
+      await peerC.click("#share");
+      await viewer.click("#share");
+
+      await waitFor(
+        viewer,
+        () => {
+          const videos = [...document.querySelectorAll<HTMLVideoElement>(".tile video")];
+          if (videos.length !== 4 || !videos.every((v) => v.readyState >= 2 && v.videoWidth > 0)) return false;
+          return videos.some((v) => v.videoHeight > v.videoWidth);
+        },
+        { label: "4 mixed-aspect live tiles including portrait stream", timeout: 30_000 },
+      );
+      await dismissVisibleUnmute(viewer);
+
+      const cases: Array<{ width: number; height: number; chat: boolean; expectTwoCols: boolean; minPortraitHeight: number }> = [
+        { width: 1024, height: 768, chat: true, expectTwoCols: true, minPortraitHeight: 280 },
+        { width: 900, height: 600, chat: true, expectTwoCols: true, minPortraitHeight: 200 },
+        { width: 800, height: 600, chat: true, expectTwoCols: false, minPortraitHeight: 195 },
+        { width: 390, height: 844, chat: false, expectTwoCols: false, minPortraitHeight: 195 },
+      ];
+
+      for (const vp of cases) {
+        await viewer.setViewportSize({ width: vp.width, height: vp.height });
+        await viewer.evaluate((wantChat: boolean) => {
+          const panel = document.getElementById("chat-panel");
+          const isOpen = Boolean(panel && !panel.hidden);
+          if (isOpen !== wantChat) document.getElementById("chat-btn")?.click();
+        }, vp.chat);
+        await viewer.waitForTimeout(150);
+
+        const snap = await readTileSnapshots(viewer);
+        assert.equal(snap.tiles.length, 4, `expected 4 grid tiles at ${vp.width}x${vp.height}`);
+        assert.equal(snap.docScrollX, false, `horizontal overflow at ${vp.width}x${vp.height} (chat=${String(vp.chat)})`);
+
+        if (vp.expectTwoCols) {
+          const distinctCols = new Set(snap.tiles.map((t) => Math.round((t.tileRect.left + t.tileRect.right) / 40)));
+          assert.ok(
+            distinctCols.size >= 2,
+            `expected 2-column grid at ${vp.width}x${vp.height} (chat=${String(vp.chat)}), got single column`,
+          );
+          assert.equal(snap.stageScrollY, false, `2x2 grid should fit without vertical scroll at ${vp.width}x${vp.height}`);
+        }
+
+        const portrait = snap.tiles.find((t) => t.label.startsWith("peerB #"));
+        assert.ok(portrait, `missing portrait peerB tile at ${vp.width}x${vp.height}`);
+        assert.ok(
+          portrait.tileRect.height >= vp.minPortraitHeight,
+          `portrait tile crushed at ${vp.width}x${vp.height}: height=${String(Math.round(portrait.tileRect.height))} < ${String(vp.minPortraitHeight)}`,
+        );
+
+        for (const t of snap.tiles) {
+          assert.deepEqual(
+            t.controlsClippedButtons,
+            [],
+            `tile ${t.label} clipped controls at ${vp.width}x${vp.height}: ${t.controlsClippedButtons.join(", ")}`,
+          );
+          assert.equal(t.labelOverflowed, false, `tile ${t.label} label overflowed at ${vp.width}x${vp.height}`);
+        }
+
+        const overlapIssues = await viewer.evaluate(() => {
+          const bad: string[] = [];
+          for (const tile of document.querySelectorAll<HTMLElement>(".tile:not([hidden])")) {
+            const tr = tile.getBoundingClientRect();
+            const ctrl = tile.querySelector<HTMLElement>(".tile-controls")?.getBoundingClientRect();
+            const lbl = tile.querySelector<HTMLElement>(".tile-label")?.getBoundingClientRect();
+            if (!ctrl) continue;
+            if (ctrl.left < tr.left - 1 || ctrl.right > tr.right + 1 || ctrl.bottom > tr.bottom + 1) {
+              bad.push(`${tile.dataset["peer"]} controls overflow tile`);
+            }
+            if (lbl && ctrl.left < lbl.right - 1 && lbl.left < ctrl.right - 1 && ctrl.top < lbl.bottom - 1 && lbl.top < ctrl.bottom - 1) {
+              bad.push(`${tile.dataset["peer"]} controls overlap label`);
+            }
+          }
+          return bad;
+        });
+        assert.deepEqual(overlapIssues, [], `tile control collisions at ${vp.width}x${vp.height}: ${overlapIssues.join("; ")}`);
+      }
+    } finally {
+      await cleanupRoomState();
+    }
+  });
 });

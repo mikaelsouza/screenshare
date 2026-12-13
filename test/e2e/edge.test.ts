@@ -600,6 +600,108 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
     }
   });
 
+  await it("wraps streaming footer controls cleanly on narrow viewports without overlapping Stop sharing or clipping popovers", async () => {
+    const viewports: Array<[number, number]> = [
+      [800, 600],
+      [600, 720],
+      [500, 720],
+      [390, 844],
+    ];
+    try {
+      await host.click("#share");
+      await waitFor(host, () => document.getElementById("share")?.textContent === "Stop sharing", {
+        label: "host starts sharing for narrow footer test",
+      });
+      await host.hover('.tile[data-peer="__self"]');
+      await host.click('.tile[data-peer="__self"] .tile-hide-self');
+      await waitFor(host, () => document.getElementById("toggle-preview")?.hidden === false, {
+        label: "#toggle-preview visible for worst-case footer width",
+      });
+
+      for (const [width, height] of viewports) {
+        await host.setViewportSize({ width, height });
+        const metrics = await host.evaluate(() => {
+          const ids = ["preset-btn", "codec-btn", "degradation-btn", "toggle-preview", "mute-audio", "share"];
+          const controlsRect = document.getElementById("controls")?.getBoundingClientRect();
+          const buttons = ids.map((id) => {
+            const el = document.getElementById(id);
+            if (!el || el.hidden) throw new Error(`Missing visible footer button #${id}`);
+            const rect = el.getBoundingClientRect();
+            const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            const unobstructed = Boolean(topEl && (topEl === el || el.contains(topEl)));
+            return {
+              id,
+              left: rect.left,
+              right: rect.right,
+              top: rect.top,
+              bottom: rect.bottom,
+              unobstructed,
+            };
+          });
+          return {
+            controlsHeight: Math.round(controlsRect?.height ?? 0),
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            buttons,
+          };
+        });
+
+        assert.ok(
+          metrics.scrollWidth <= metrics.innerWidth,
+          `streaming horizontal overflow at ${String(width)}x${String(height)}: ${String(metrics.scrollWidth)} > ${String(metrics.innerWidth)}`,
+        );
+        if (width >= 800) {
+          assert.equal(metrics.controlsHeight, 52, `streaming desktop footer height at ${String(width)}x${String(height)}`);
+        }
+        for (const btn of metrics.buttons) {
+          assert.equal(btn.unobstructed, true, `#${btn.id} was obstructed at ${String(width)}x${String(height)}`);
+          assert.ok(
+            btn.left >= -0.5 && btn.right <= metrics.innerWidth + 0.5,
+            `#${btn.id} overflowed viewport at ${String(width)}x${String(height)}`,
+          );
+        }
+        for (let i = 0; i < metrics.buttons.length; i++) {
+          for (let j = i + 1; j < metrics.buttons.length; j++) {
+            const a = metrics.buttons[i]!;
+            const b = metrics.buttons[j]!;
+            const overlaps = a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+            assert.equal(overlaps, false, `#${a.id} overlapped #${b.id} at ${String(width)}x${String(height)}`);
+          }
+        }
+
+        await host.click("#degradation-btn");
+        const pop = await host.evaluate(() => {
+          const menu = document.getElementById("degradation-menu");
+          if (!menu || menu.hidden) throw new Error("Expected #degradation-menu to open");
+          const rect = menu.getBoundingClientRect();
+          return {
+            left: rect.left,
+            right: rect.right,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+          };
+        });
+        assert.ok(pop.left >= -0.5 && pop.right <= pop.innerWidth + 0.5, `#degradation-menu clipped at ${String(width)}x${String(height)}`);
+        assert.ok(pop.scrollWidth <= pop.innerWidth, `#degradation-menu caused overflow at ${String(width)}x${String(height)}`);
+        await host.click("#degradation-btn");
+      }
+
+      // At 390x844, clicking #mute-audio and #share ("Stop sharing") must work directly without interception.
+      await host.click("#mute-audio");
+      assert.equal(await host.getAttribute("#mute-audio", "aria-pressed"), "true");
+      await host.click("#share");
+      await waitFor(host, () => document.getElementById("share")?.textContent === "Share screen", {
+        label: "host stops sharing from 390x844 viewport",
+      });
+      const afterStopHeight = await host.evaluate(() => Math.round(document.getElementById("controls")?.getBoundingClientRect().height ?? 0));
+      assert.equal(afterStopHeight, 52, "footer returns to 52px after stopping share at 390x844");
+    } finally {
+      const stillSharing = await host.evaluate(() => document.getElementById("share")?.textContent === "Stop sharing").catch(() => false);
+      if (stillSharing) await host.click("#share").catch(() => {});
+      await host.setViewportSize({ width: 1280, height: 720 });
+    }
+  });
+
   await it("keeps header controls unobstructed when status warnings and locked indicator appear across viewports", async () => {
     const viewports: Array<[number, number]> = [
       [1024, 768],
@@ -888,6 +990,84 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
         document.getElementById("recent-rooms-optout") !== null,
       { label: "Clear saved rooms clears host-rooms, recent-rooms, and legacy host: entries while keeping unrelated sessionStorage keys" },
     );
+  });
+
+  await it("allows sharing immediately in a new room even while an abandoned screen picker from the previous room is still pending", async () => {
+    // Prepare Room 2 with `late` waiting inside.
+    if (await late.evaluate(() => document.getElementById("room-bar")?.hidden === false)) {
+      await late.click("#brand-home");
+      await waitFor(late, () => document.getElementById("lobby")?.hidden === false, { label: "late returns to lobby" });
+    }
+    await late.click("#create");
+    await waitFor(late, inRoom, { label: "late creates room 2" });
+    const room2Invite = await readHostInvite(late);
+
+    // Host creates Room 1 and wraps getDisplayMedia so call #1 stays pending until explicitly released.
+    await host.click("#create");
+    await waitFor(host, inRoom, { label: "host creates room 1" });
+    await host.evaluate(() => {
+      const orig = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
+      let calls = 0;
+      let releaseFirst: (() => void) | null = null;
+      (window as unknown as { __releaseStalePicker?: () => void }).__releaseStalePicker = () => releaseFirst?.();
+      Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", {
+        configurable: true,
+        value: async (opts?: DisplayMediaStreamOptions) => {
+          calls++;
+          if (calls === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return orig(opts);
+        },
+      });
+    });
+
+    try {
+      // Trigger picker #1 in Room 1 (stays pending), then return to lobby and join Room 2.
+      await host.click("#share");
+      await host.click("#brand-home");
+      await waitFor(host, () => document.getElementById("lobby")?.hidden === false, {
+        label: "host leaves room 1 while picker is pending",
+      });
+
+      await joinWith(host, room2Invite);
+      await waitFor(host, inRoom, { label: "host joins room 2" });
+
+      // Clicking Share screen in Room 2 must start sharing immediately despite Room 1's pending picker.
+      await host.click("#share");
+      await waitFor(host, () => document.getElementById("share")?.textContent === "Stop sharing", {
+        label: "host starts sharing immediately in room 2",
+      });
+      await framesGrow(late, "late receives live video from host in room 2");
+
+      // Now release Room 1's stale picker: it must stop its own leaked tracks without disrupting Room 2's share.
+      await host.evaluate(() => {
+        (window as unknown as { __releaseStalePicker?: () => void }).__releaseStalePicker?.();
+      });
+      await host.waitForTimeout(300);
+
+      const postSettle = await host.evaluate(() => {
+        const liveStreams = (window.__gdmStreams ?? []).filter((s) => s.getTracks().some((t) => t.readyState === "live"));
+        return {
+          shareText: document.getElementById("share")?.textContent ?? "",
+          selfTiles: document.querySelectorAll('.tile[data-peer="__self"]').length,
+          liveStreamCount: liveStreams.length,
+        };
+      });
+      assert.equal(postSettle.shareText, "Stop sharing", "stale picker resolution must not stop room 2 share");
+      assert.equal(postSettle.selfTiles, 1, "self preview tile must remain active in room 2");
+      assert.equal(postSettle.liveStreamCount, 1, "stale Room 1 stream tracks must be stopped with no leak");
+      await framesGrow(late, "late continues receiving video after stale picker settles");
+    } finally {
+      await host.evaluate(() => {
+        (window as unknown as { __releaseStalePicker?: () => void }).__releaseStalePicker?.();
+      }).catch(() => {});
+      if (await host.evaluate(() => document.getElementById("share")?.textContent === "Stop sharing").catch(() => false)) {
+        await host.click("#share").catch(() => {});
+      }
+    }
   });
 
   await it("serves /privacy.html with strict CSP headers and zero CSP violations", async () => {
