@@ -51,6 +51,9 @@ export const PROMOTED_HOST_KEY = "promotedHost";
 /** Storage key: durable marker set whenever a mid-session host promotion occurs or is claimed, cleared on 15m reset. */
 export const HOST_PROMOTED_KEY = "hostPromoted";
 
+/** Storage key: peer ID of the active host session (updated on host join/promotion, cleared on 15m reset). */
+export const ACTIVE_HOST_ID_KEY = "activeHostId";
+
 /** Storage key: true while the host has locked the room to new joins. */
 export const LOCKED_KEY = "locked";
 
@@ -80,6 +83,9 @@ export const UNUSED_ROOM_TTL_MS: number = 12 * 60 * 60 * 1000;
 
 /** Hard cap on stored ticket/deny maps so a single DO key stays well below Cloudflare's 128 KiB limit. */
 export const MAX_STORED_ENTRIES = 128;
+
+/** Maximum prior rejoin hashes retained per socket attachment (bounded well under DO's 2 KiB attachment limit). */
+export const MAX_PREV_REJOIN_HASHES = 6;
 
 /** How long a kicked address is refused. */
 export const KICK_BAN_MS: number = 15 * 60 * 1000;
@@ -111,6 +117,7 @@ export interface MemberEntry {
   joinedAt?: number;
   rotationGrace?: boolean;
   creatorHost?: boolean;
+  prevRejoinHashes?: string[];
 }
 
 export const MemberEntrySchema: z.ZodType<MemberEntry> = z
@@ -122,9 +129,10 @@ export const MemberEntrySchema: z.ZodType<MemberEntry> = z
     joinedAt: z.number().optional(),
     rotationGrace: z.boolean().optional(),
     creatorHost: z.boolean().optional(),
+    prevRejoinHashes: z.array(z.string()).max(MAX_PREV_REJOIN_HASHES).optional(),
   })
   .transform(
-    ({ until, id, sharing, ip, joinedAt, rotationGrace, creatorHost }): MemberEntry => ({
+    ({ until, id, sharing, ip, joinedAt, rotationGrace, creatorHost, prevRejoinHashes }): MemberEntry => ({
       until,
       ...(id !== undefined ? { id } : {}),
       ...(sharing !== undefined ? { sharing } : {}),
@@ -132,6 +140,7 @@ export const MemberEntrySchema: z.ZodType<MemberEntry> = z
       ...(joinedAt !== undefined ? { joinedAt } : {}),
       ...(rotationGrace ? { rotationGrace: true } : {}),
       ...(creatorHost ? { creatorHost: true } : {}),
+      ...(prevRejoinHashes !== undefined && prevRejoinHashes.length > 0 ? { prevRejoinHashes } : {}),
     }),
   );
 
@@ -164,6 +173,8 @@ export interface PeerAttachment {
   creatorHost?: boolean;
   /** Hash of the rejoin ticket this socket was issued. */
   rejoinHash?: string;
+  /** Recent prior rejoin ticket hashes for this same peer session (survives lost welcome / rotation frames). */
+  prevRejoinHashes?: string[];
 }
 
 export const PeerAttachmentSchema: z.ZodType<PeerAttachment> = z
@@ -179,6 +190,7 @@ export const PeerAttachmentSchema: z.ZodType<PeerAttachment> = z
     host: z.boolean().optional(),
     creatorHost: z.boolean().optional(),
     rejoinHash: z.string().optional(),
+    prevRejoinHashes: z.array(z.string()).max(MAX_PREV_REJOIN_HASHES).optional(),
   })
   .transform(
     ({
@@ -193,6 +205,7 @@ export const PeerAttachmentSchema: z.ZodType<PeerAttachment> = z
       host,
       creatorHost,
       rejoinHash,
+      prevRejoinHashes,
     }): PeerAttachment => ({
       id,
       name,
@@ -205,6 +218,7 @@ export const PeerAttachmentSchema: z.ZodType<PeerAttachment> = z
       ...(host !== undefined ? { host } : {}),
       ...(creatorHost !== undefined ? { creatorHost } : {}),
       ...(rejoinHash !== undefined ? { rejoinHash } : {}),
+      ...(prevRejoinHashes !== undefined && prevRejoinHashes.length > 0 ? { prevRejoinHashes } : {}),
     }),
   );
 

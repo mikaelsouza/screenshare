@@ -6,6 +6,7 @@ import {
   EMPTY_ROOM_TTL_MS,
   EMPTY_SESSION_CLEANUP_MS,
   HOST_GRACE_MS,
+  MAX_PREV_REJOIN_HASHES,
   OCCUPIED_FALLBACK_ALARM_MS,
   UNUSED_ROOM_TTL_MS,
   type MemberEntry,
@@ -311,7 +312,10 @@ export function evaluateUpgradeOrigin(
 
 export interface DisconnectTicketInput {
   now: number;
-  attachment: Pick<PeerAttachment, "id" | "sharing" | "ip" | "joinedAt" | "openedAt" | "creatorHost">;
+  attachment: Pick<
+    PeerAttachment,
+    "id" | "sharing" | "ip" | "joinedAt" | "openedAt" | "creatorHost" | "host" | "prevRejoinHashes"
+  >;
   existing: MemberEntry | undefined;
 }
 
@@ -326,6 +330,9 @@ function applyDisconnectMetadata(
   const joinedAt = existing?.joinedAt ?? attachment.joinedAt ?? attachment.openedAt;
   if (joinedAt !== undefined) ticket.joinedAt = joinedAt;
   if (existing?.creatorHost === true || attachment.creatorHost === true) ticket.creatorHost = true;
+  if (attachment.host === true && attachment.prevRejoinHashes && attachment.prevRejoinHashes.length > 0) {
+    ticket.prevRejoinHashes = attachment.prevRejoinHashes.slice(-MAX_PREV_REJOIN_HASHES);
+  }
 }
 
 /** Build the persisted rejoin ticket on non-kicked disconnect (preserving active rotation grace). */

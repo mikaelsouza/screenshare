@@ -2078,6 +2078,330 @@ describe("RoomDO security & PR 1 flows", () => {
     b2.close();
   });
 
+  it("refuses stale background resume:true host reconnects with session-replaced (1008) instead of evicting an active host tab", async () => {
+    const h1 = await Client.connect();
+    const wh1 = await h1.joinAsHost("host");
+    const b = await Client.connect();
+    await b.join("bob");
+    await h1.nextOf("peer-joined");
+
+    // Host Tab 1 drops offline (simulating Wi-Fi blip; ticket remains in MEMBERS_KEY).
+    h1.close();
+    expect((await b.nextOf("peer-left")).id).toBe(wh1.selfId);
+
+    // User opens Host Tab 2 explicitly (non-resume join with hostToken) -> Tab 2 becomes active host.
+    const h2 = await Client.connect();
+    const wh2 = await h2.joinAsHost("host");
+    expect(wh2.host).toBe(true);
+    expect((await b.nextOf("peer-joined")).peer.id).toBe(wh2.selfId);
+
+    // Case 1: Stale Tab 1 auto-reconnects with resume: true + old rejoinToken + hostToken -> refused with 1008 session-replaced!
+    const h1Reconnect = await Client.connect();
+    const h1ReconnectClosed = closeCodeOf(h1Reconnect.ws);
+    h1Reconnect.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh1.rejoinToken,
+      resume: true,
+    });
+    expect((await h1Reconnect.nextOf("error")).code).toBe("session-replaced");
+    expect(await h1ReconnectClosed).toBe(1008);
+
+    // Case 2: Stale Tab 1 auto-reconnects with resume: true WITHOUT rejoinToken -> also refused with 1008 session-replaced!
+    const h1NoTicket = await Client.connect();
+    const h1NoTicketClosed = closeCodeOf(h1NoTicket.ws);
+    h1NoTicket.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      resume: true,
+    });
+    expect((await h1NoTicket.nextOf("error")).code).toBe("session-replaced");
+    expect(await h1NoTicketClosed).toBe(1008);
+
+    // Active Host Tab 2 and Bob remain completely undisturbed.
+    expect(await h2.silentFor(150)).toBe(true);
+    expect(await b.silentFor(150)).toBe(true);
+
+    // Case 3: Legitimate half-open same-tab resume on Tab 2 (matching wh2.rejoinToken) STILL resumes in place!
+    const h2OldClosed = closeCodeOf(h2.ws);
+    const h2Resume = await Client.connect();
+    h2Resume.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh2.rejoinToken,
+      resume: true,
+    });
+    const wh2Resumed = await h2Resume.nextOf("welcome");
+    expect(wh2Resumed.selfId).toBe(wh2.selfId);
+    expect(wh2Resumed.host).toBe(true);
+    expect((await h2.nextOf("error")).code).toBe("session-replaced");
+    expect(await h2OldClosed).toBe(1008);
+    expect(await b.silentFor(150)).toBe(true);
+
+    // Case 4: Legitimate half-open same-tab host resume after invite rotation (old wh2Resumed.rejoinToken in rotation grace, matched via ticketPeerId)!
+    h2Resume.send({ t: "rotate-password" });
+    await h2Resume.nextOf("room-password");
+    await b.nextOf("room-password");
+    const h2ResumeClosed = closeCodeOf(h2Resume.ws);
+    const h2GraceResume = await Client.connect();
+    h2GraceResume.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh2Resumed.rejoinToken,
+      resume: true,
+    });
+    const wh2Grace = await h2GraceResume.nextOf("welcome");
+    expect(wh2Grace.selfId).toBe(wh2.selfId);
+    expect(wh2Grace.host).toBe(true);
+    expect((await h2Resume.nextOf("error")).code).toBe("session-replaced");
+    expect(await h2ResumeClosed).toBe(1008);
+    expect(await b.silentFor(150)).toBe(true);
+
+    // Case 5: Explicit non-resume Tab 3 join STILL intentionally takes over from Tab 2!
+    const h2GraceClosed = closeCodeOf(h2GraceResume.ws);
+    const h3 = await Client.connect();
+    const wh3 = await h3.joinAsHost("host");
+    expect(wh3.host).toBe(true);
+    expect(wh3.selfId).not.toBe(wh2.selfId);
+    expect((await h2GraceResume.nextOf("error")).code).toBe("session-replaced");
+    expect(await h2GraceClosed).toBe(1008);
+
+    h3.close();
+    b.close();
+  });
+
+  it("refuses stale resume:true host reconnect with session-replaced (1008) even when the room is at MAX_ROOM_SIZE", async () => {
+    const h1 = await Client.connect();
+    const wh1 = await h1.joinAsHost("host");
+    h1.close();
+    await new Promise((r) => setTimeout(r, 100));
+
+    const h2 = await Client.connect();
+    await h2.joinAsHost("host");
+    const guests: Client[] = [];
+    for (let i = 0; i < MAX_ROOM_SIZE - 1; i++) {
+      const g = await Client.connect();
+      await g.join(`guest-${i}`);
+      await h2.nextOf("peer-joined");
+      guests.push(g);
+    }
+
+    const stale = await Client.connect();
+    const staleClosed = closeCodeOf(stale.ws);
+    stale.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh1.rejoinToken,
+      resume: true,
+    });
+    expect((await stale.nextOf("error")).code).toBe("session-replaced");
+    expect(await staleClosed).toBe(1008);
+    expect(await h2.silentFor(150)).toBe(true);
+
+    h2.close();
+    for (const g of guests) g.close();
+  });
+
+  it("preserves single-tab host resume across lost welcome retries, pipelined rotations/kicks, and >25s half-open/closed rotation lag", async () => {
+    const h1 = await Client.connect();
+    const wh1 = await h1.joinAsHost("host");
+    const alice = await Client.connect();
+    const wa = await alice.join("alice");
+    await h1.nextOf("peer-joined");
+    const carol = await Client.connect();
+    const wc = await carol.join("carol");
+    await h1.nextOf("peer-joined");
+    const bob = await Client.connect();
+    await bob.join("bob");
+    await h1.nextOf("peer-joined");
+
+    // 1. Half-open resume attempt #1 commits, welcome is lost on wire -> retry #2 with original wh1.rejoinToken succeeds.
+    const h1Attempt1 = await Client.connect();
+    h1Attempt1.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh1.rejoinToken,
+      resume: true,
+    });
+    const wAttempt1 = await h1Attempt1.nextOf("welcome");
+    expect(wAttempt1.selfId).toBe(wh1.selfId);
+
+    const attempt1Closed = closeCodeOf(h1Attempt1.ws);
+    const h1Attempt2 = await Client.connect();
+    h1Attempt2.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh1.rejoinToken,
+      resume: true,
+    });
+    const wAttempt2 = await h1Attempt2.nextOf("welcome");
+    expect(wAttempt2.selfId).toBe(wh1.selfId);
+    expect(wAttempt2.host).toBe(true);
+    expect(await attempt1Closed).toBe(1008);
+
+    // 2. Cleanly closed attempt #2 after lost welcome -> retry #3 with wh1.rejoinToken still succeeds even past 25s grace!
+    h1Attempt2.close();
+    expect((await bob.nextOf("peer-left")).id).toBe(wh1.selfId);
+    const stub = env.ROOMS.get(env.ROOMS.idFromName(CODE));
+    await runInDurableObject(stub, async (_i, state) => {
+      const members = (await state.storage.get<Record<string, { until: number; rotationGrace?: boolean }>>("members")) ?? {};
+      for (const entry of Object.values(members)) {
+        if (entry.rotationGrace) entry.until = Date.now() - 1000;
+      }
+      await state.storage.put("members", members);
+    });
+    const h1Attempt3 = await Client.connect();
+    h1Attempt3.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh1.rejoinToken,
+      resume: true,
+    });
+    const wAttempt3 = await h1Attempt3.nextOf("welcome");
+    expect(wAttempt3.host).toBe(true);
+    expect((await bob.nextOf("peer-joined")).peer.id).toBe(wAttempt3.selfId);
+
+    // 3. Pipelined rotate-password + kick(alice) + kick(carol) before downlink delivers room-password ->
+    // half-open resume with pre-rotation wAttempt3.rejoinToken still succeeds!
+    h1Attempt3.send({ t: "rotate-password" });
+    h1Attempt3.send({ t: "kick", id: wa.selfId });
+    h1Attempt3.send({ t: "kick", id: wc.selfId });
+    await bob.nextOf("room-password");
+    await bob.nextOf("room-password");
+    await bob.nextOf("room-password");
+
+    // 4. Even after aging rotationGrace tickets past 25s while socket stays half-open, prevRejoinHashes matches!
+    await runInDurableObject(stub, async (_i, state) => {
+      const members = (await state.storage.get<Record<string, { until: number; rotationGrace?: boolean }>>("members")) ?? {};
+      for (const entry of Object.values(members)) {
+        if (entry.rotationGrace) entry.until = Date.now() - 1000;
+      }
+      await state.storage.put("members", members);
+    });
+
+    const attempt3Closed = closeCodeOf(h1Attempt3.ws);
+    const h1AfterRot = await Client.connect();
+    h1AfterRot.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wAttempt3.rejoinToken,
+      resume: true,
+    });
+    const wAfterRot = await h1AfterRot.nextOf("welcome");
+    expect(wAfterRot.selfId).toBe(wAttempt3.selfId);
+    expect(wAfterRot.host).toBe(true);
+    expect(await attempt3Closed).toBe(1008);
+    expect(await bob.silentFor(150)).toBe(true);
+
+    // 5. Cleanly closed after rotate-password before receiving room-password, then reconnects >25s later -> still succeeds!
+    h1AfterRot.send({ t: "rotate-password" });
+    await bob.nextOf("room-password");
+    h1AfterRot.close();
+    expect((await bob.nextOf("peer-left")).id).toBe(wAfterRot.selfId);
+    await runInDurableObject(stub, async (_i, state) => {
+      const members = (await state.storage.get<Record<string, { until: number; rotationGrace?: boolean }>>("members")) ?? {};
+      for (const entry of Object.values(members)) {
+        if (entry.rotationGrace) entry.until = Date.now() - 1000;
+      }
+      await state.storage.put("members", members);
+    });
+    const h1AfterCleanClose = await Client.connect();
+    h1AfterCleanClose.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wAfterRot.rejoinToken,
+      resume: true,
+    });
+    const wAfterCleanClose = await h1AfterCleanClose.nextOf("welcome");
+    expect(wAfterCleanClose.host).toBe(true);
+
+    h1AfterCleanClose.close();
+    bob.close();
+  });
+
+  it("blocks stale Tab 1 resume even during Active Tab 2 disconnect blips while letting Tab 2 resume and clearing activeHostId on 15m cleanup", async () => {
+    const h1 = await Client.connect();
+    const wh1 = await h1.joinAsHost("host");
+    const bob = await Client.connect();
+    await bob.join("bob");
+    await h1.nextOf("peer-joined");
+
+    // Tab 1 drops offline; Tab 2 explicitly takes over (revoking Tab 1's tickets and claiming activeHostId).
+    h1.close();
+    expect((await bob.nextOf("peer-left")).id).toBe(wh1.selfId);
+    const h2 = await Client.connect();
+    const wh2 = await h2.joinAsHost("host");
+    expect(wh2.host).toBe(true);
+    expect((await bob.nextOf("peer-joined")).peer.id).toBe(wh2.selfId);
+
+    // Tab 2 suffers a brief disconnect blip (0 active host sockets momentarily).
+    h2.close();
+    expect((await bob.nextOf("peer-left")).id).toBe(wh2.selfId);
+
+    // Stale Tab 1 auto-reconnects during Tab 2's blip -> refused with 1008 session-replaced!
+    const h1Stale = await Client.connect();
+    const h1StaleClosed = closeCodeOf(h1Stale.ws);
+    h1Stale.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh1.rejoinToken,
+      resume: true,
+    });
+    expect((await h1Stale.nextOf("error")).code).toBe("session-replaced");
+    expect(await h1StaleClosed).toBe(1008);
+
+    // Active Tab 2 finishes reconnecting from its blip -> resumes cleanly with wh2.selfId!
+    const h2Back = await Client.connect();
+    h2Back.send({
+      t: "join",
+      room: CODE,
+      displayName: "host",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wh2.rejoinToken,
+      resume: true,
+    });
+    const wh2Back = await h2Back.nextOf("welcome");
+    expect(wh2Back.selfId).toBe(wh2.selfId);
+    expect(wh2Back.host).toBe(true);
+    expect((await bob.nextOf("peer-joined")).peer.id).toBe(wh2.selfId);
+
+    // Room empties and 15m empty-session cleanup runs -> activeHostId is cleared.
+    h2Back.close();
+    bob.close();
+    await new Promise((r) => setTimeout(r, 80));
+    const stub = env.ROOMS.get(env.ROOMS.idFromName(CODE));
+    await runInDurableObject(stub, async (_i, state) => {
+      await state.storage.put("emptySince", Date.now() - 16 * 60 * 1000);
+    });
+    await runDurableObjectAlarm(stub);
+    const activeHostAfterReset = await runInDurableObject(stub, (_i, state) =>
+      state.storage.get<string>("activeHostId"),
+    );
+    expect(activeHostAfterReset).toBeUndefined();
+  });
+
   it("clears stale hostGoneAt when the last peer disconnects and the room becomes empty", async () => {
     const h = await Client.connect();
     await h.joinAsHost("host");
@@ -3468,19 +3792,11 @@ describe("Worker and RoomDO uncovered branch coverage", () => {
     const observer = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.140" });
     await observer.join("observer");
 
-    const host = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.141" });
-    const wHost = await host.joinAsHost("host");
-    await observer.nextOf("peer-joined");
-
     const guest = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.142" });
     const wGuest = await guest.join("guest");
     await observer.nextOf("peer-joined");
-    await host.nextOf("peer-joined");
 
-    // Close original host first so resuming guest deterministically upgrades host + sharing in-place
-    host.close();
-    expect((await observer.nextOf("peer-left")).id).toBe(wHost.selfId);
-
+    // No host has joined yet -> guest resuming in-place with HOST_TOKEN upgrades host + sharing in-place.
     const resumed = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.142" });
     const guestReplaced = closeCodeOf(guest.ws);
     resumed.send({
@@ -3501,12 +3817,26 @@ describe("Worker and RoomDO uncovered branch coverage", () => {
     expect(promoEvents).toContainEqual({ t: "host-promoted", hostId: wResumed.selfId });
     expect(await guestReplaced).toBe(1008);
 
-    // Multi-socket eviction (isResume matching both another guest ticket and an active host socket)
+    // Background resume:true presenting another peer's rejoinToken + HOST_TOKEN must NOT evict the active host.
     const extraGuest = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.143" });
     const wExtra = await extraGuest.join("extra");
     await observer.nextOf("peer-joined");
     await resumed.nextOf("peer-joined");
 
+    const blockedResume = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.143" });
+    const blockedClosed = closeCodeOf(blockedResume.ws);
+    blockedResume.send({
+      t: "join",
+      room: CODE,
+      displayName: "extra",
+      hostToken: HOST_TOKEN,
+      rejoinToken: wExtra.rejoinToken,
+      resume: true,
+    });
+    expect((await blockedResume.nextOf("error")).code).toBe("session-replaced");
+    expect(await blockedClosed).toBe(1008);
+
+    // Explicit non-resume join matching both an extra guest ticket and the active host evicts both sockets.
     const multi = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.143" });
     const resumedEvicted = closeCodeOf(resumed.ws);
     const extraEvicted = closeCodeOf(extraGuest.ws);
@@ -3516,12 +3846,9 @@ describe("Worker and RoomDO uncovered branch coverage", () => {
       displayName: "extra",
       hostToken: HOST_TOKEN,
       rejoinToken: wExtra.rejoinToken,
-      resume: true,
     });
     const wMulti = await multi.nextOf("welcome");
-    expect([wResumed.selfId, wExtra.selfId]).toContain(wMulti.selfId);
-    const leftId = wMulti.selfId === wExtra.selfId ? wResumed.selfId : wExtra.selfId;
-    expect((await observer.nextOf("peer-left")).id).toBe(leftId);
+    expect(wMulti.host).toBe(true);
     expect(await resumedEvicted).toBe(1008);
     expect(await extraEvicted).toBe(1008);
 
