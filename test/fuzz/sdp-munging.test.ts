@@ -149,6 +149,61 @@ describe("Fuzzing Suite: Opus & Video SDP Munging (Feature 42)", () => {
     );
   });
 
+  it("munges every m=audio and m=video section independently across multi-section mutual-share SDPs", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 96, max: 120 }),
+        fc.integer({ min: 96, max: 120 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.integer({ min: 1000, max: 16_000 }),
+        (pt1, pt2, hasFmtp1, hasFmtp2, startKbps) => {
+          const lines = [
+            "v=0",
+            `m=video 9 UDP/TLS/RTP/SAVPF ${pt1}`,
+            `a=rtpmap:${pt1} H264/90000`,
+            ...(hasFmtp1 ? [`a=fmtp:${pt1} profile-level-id=42e01f`] : []),
+            `m=audio 9 UDP/TLS/RTP/SAVPF ${pt1}`,
+            `a=rtpmap:${pt1} opus/48000/2`,
+            ...(hasFmtp1 ? [`a=fmtp:${pt1} minptime=10;useinbandfec=1`] : []),
+            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+            `m=video 9 UDP/TLS/RTP/SAVPF ${pt2}`,
+            `a=rtpmap:${pt2} AV1/90000`,
+            ...(hasFmtp2 ? [`a=fmtp:${pt2} profile=0`] : []),
+            `m=audio 9 UDP/TLS/RTP/SAVPF ${pt2}`,
+            `a=rtpmap:${pt2} opus/48000/2`,
+            ...(hasFmtp2 ? [`a=fmtp:${pt2} minptime=10;stereo=0;usedtx=1`] : []),
+            "",
+          ].join("\r\n");
+
+          const munged = mungeVideoSdp(mungeOpusSdp(lines), startKbps);
+          const twice = mungeVideoSdp(mungeOpusSdp(munged), startKbps);
+          expect(twice).toBe(munged);
+
+          const sections = munged.split(/(?=^m=)/m);
+          const audioSections = sections.filter((s) => s.startsWith("m=audio"));
+          const videoSections = sections.filter((s) => s.startsWith("m=video"));
+          expect(audioSections).toHaveLength(2);
+          expect(videoSections).toHaveLength(2);
+
+          for (const sec of audioSections) {
+            expect(sec).toContain("stereo=1");
+            expect(sec).toContain("sprop-stereo=1");
+            expect(sec).toContain("maxaveragebitrate=256000");
+            expect(sec).toContain("usedtx=0");
+            expect(sec).not.toContain("x-google-start-bitrate=");
+          }
+          for (const sec of videoSections) {
+            expect(sec).toContain(`x-google-start-bitrate=${startKbps}`);
+            expect(sec).not.toContain("stereo=1");
+          }
+          return true;
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
   it("fuzzes applyVideoEncoding and applyAudioEncoding across arbitrary presets and sender parameter structures", async () => {
     const { applyAudioEncoding, applyVideoEncoding, DEFAULT_DEGRADATION_MODE } = await import("@src/quality");
 

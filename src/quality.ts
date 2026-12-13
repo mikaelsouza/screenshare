@@ -171,12 +171,61 @@ export function tuneReceiverLatency(receiver: RTCRtpReceiver, targetMs = 0): voi
   }
 }
 
+const OPUS_WANTED_FMTP = "stereo=1;sprop-stereo=1;maxaveragebitrate=256000;maxplaybackrate=48000;usedtx=0";
+const OPUS_FMTP_STRIP_RE = /^(?:stereo|sprop-stereo|maxaveragebitrate|maxplaybackrate|usedtx)[ \t]*=/i;
+const OPUS_RTPMAP_RE = /^a=rtpmap:(0|[1-9]\d*) [Oo][Pp][Uu][Ss]\/48000\/2[ \t]*$/gm;
+const VIDEO_RTPMAP_RE = /^a=rtpmap:(0|[1-9]\d*) (?:[Vv][Pp][89]|[Hh]264|[Aa][Vv]1)\/90000[ \t]*$/gm;
+const VIDEO_FMTP_STRIP_RE = /^x-google-start-bitrate[ \t]*=/i;
+const SDP_SECTION_SPLIT_RE = /(?=^m=)/m;
+
+function mungeSectionFmtp(
+  section: string,
+  eol: string,
+  rtpmapRe: RegExp,
+  linePattern: (pt: string) => RegExp,
+  stripKeyRe: RegExp,
+  wanted: string,
+): string {
+  const matches = [...section.matchAll(rtpmapRe)];
+  if (matches.length === 0) return section;
+
+  const seenPts = new Set<string>();
+  let out = section;
+
+  for (const match of matches) {
+    const pt = match[1];
+    if (!pt || Number(pt) > 127 || seenPts.has(pt)) continue;
+    seenPts.add(pt);
+
+    const fmtpRe = new RegExp(`^a=fmtp:${pt}(?: (.*))?$`, "gm");
+    if (fmtpRe.test(out)) {
+      out = out.replace(fmtpRe, (_full, existing: string | undefined) => {
+        const keep = (existing ?? "")
+          .split(";")
+          .map((s) => s.trim())
+          .filter((s) => s && !stripKeyRe.test(s));
+        return `a=fmtp:${pt} ${[...keep, wanted].join(";")}`;
+      });
+    } else {
+      out = out.replace(linePattern(pt), (line) => `${line}${eol}a=fmtp:${pt} ${wanted}`);
+    }
+  }
+
+  return out;
+}
+
+function detectSdpEol(sdp: string): string {
+  return sdp.includes("\r\n") || !sdp.includes("\n") ? "\r\n" : "\n";
+}
+
 /**
- * Force stereo, high-bitrate, always-on Opus.
+ * Force stereo, high-bitrate, always-on Opus across every `m=` section.
  *
  * None of this is reachable through setParameters() — the fmtp line is the only
  * control surface the browser exposes, so SDP munging is the standard and only
- * approach. Kept in one function so the ugliness is contained.
+ * approach. Splitting by `m=` section ensures mutual-share connections (which carry
+ * two independent `m=audio` sections on one RTCPeerConnection) negotiate stereo
+ * 256 kbps Opus on both directions rather than downmixing the second sharer to mono.
  *
  *   stereo=1 / sprop-stereo=1 -> actually send 2 channels (default is mono!)
  *   maxaveragebitrate         -> lift Opus off its ~32kbps voice default
@@ -184,24 +233,20 @@ export function tuneReceiverLatency(receiver: RTCRtpReceiver, targetMs = 0): voi
  *                                otherwise gate out quiet passages in games
  */
 export function mungeOpusSdp(sdp: string): string {
-  const rtpmap = sdp.match(/^a=rtpmap:(\d+) opus\/48000\/2/m);
-  if (!rtpmap?.[1]) return sdp;
-  const pt = rtpmap[1];
-
-  const wanted = "stereo=1;sprop-stereo=1;maxaveragebitrate=256000;maxplaybackrate=48000;usedtx=0";
-  const fmtpRe = new RegExp(`^a=fmtp:${pt} (.*)$`, "m");
-
-  if (fmtpRe.test(sdp)) {
-    return sdp.replace(fmtpRe, (_full, existing: string) => {
-      // Drop any keys we're about to set, keep everything else the browser chose.
-      const keep = existing
-        .split(";")
-        .map((s) => s.trim())
-        .filter((s) => s && !/^(stereo|sprop-stereo|maxaveragebitrate|maxplaybackrate|usedtx)=/.test(s));
-      return `a=fmtp:${pt} ${[...keep, wanted].join(";")}`;
-    });
-  }
-  return sdp.replace(rtpmap[0], `${rtpmap[0]}\r\na=fmtp:${pt} ${wanted}`);
+  const eol = detectSdpEol(sdp);
+  return sdp
+    .split(SDP_SECTION_SPLIT_RE)
+    .map((section) =>
+      mungeSectionFmtp(
+        section,
+        eol,
+        OPUS_RTPMAP_RE,
+        (pt) => new RegExp(`^a=rtpmap:${pt} [Oo][Pp][Uu][Ss]\\/48000\\/2[ \\t]*$`, "gm"),
+        OPUS_FMTP_STRIP_RE,
+        OPUS_WANTED_FMTP,
+      ),
+    )
+    .join("");
 }
 
 /**
@@ -220,37 +265,23 @@ export function mungeVideoSdp(
   sdp: string,
   startBitrateKbps: number = DEFAULT_START_BITRATE_KBPS,
 ): string {
-  const rtpmapRe = /^a=rtpmap:(\d+) (?:VP8|VP9|H264|AV1)\/90000\b.*$/gim;
-  const matches = [...sdp.matchAll(rtpmapRe)];
-  if (matches.length === 0) return sdp;
-
-  const wanted = `x-google-start-bitrate=${startBitrateKbps}`;
-  const seenPts = new Set<string>();
-  let out = sdp;
-
-  for (const match of matches) {
-    const raw = match[1];
-    if (!raw) continue;
-    const pt = String(Number(raw));
-    if (Number(pt) > 127 || seenPts.has(pt)) continue;
-    seenPts.add(pt);
-
-    const fmtpRe = new RegExp(`^a=fmtp:${pt} (.*)$`, "gm");
-    if (fmtpRe.test(out)) {
-      out = out.replace(fmtpRe, (_full, existing: string) => {
-        const keep = existing
-          .split(";")
-          .map((s) => s.trim())
-          .filter((s) => s && !/^x-google-start-bitrate=/i.test(s));
-        return `a=fmtp:${pt} ${[...keep, wanted].join(";")}`;
-      });
-    } else {
-      const lineRe = new RegExp(`^a=rtpmap:${pt} (?:VP8|VP9|H264|AV1)\\/90000\\b.*$`, "gim");
-      out = out.replace(lineRe, (line) => `${line}\r\na=fmtp:${pt} ${wanted}`);
-    }
-  }
-
-  return out;
+  const kbps = Math.round(startBitrateKbps);
+  if (!Number.isSafeInteger(kbps) || kbps <= 0) return sdp;
+  const eol = detectSdpEol(sdp);
+  const wanted = `x-google-start-bitrate=${kbps}`;
+  return sdp
+    .split(SDP_SECTION_SPLIT_RE)
+    .map((section) =>
+      mungeSectionFmtp(
+        section,
+        eol,
+        VIDEO_RTPMAP_RE,
+        (pt) => new RegExp(`^a=rtpmap:${pt} (?:[Vv][Pp][89]|[Hh]264|[Aa][Vv]1)\\/90000[ \\t]*$`, "gm"),
+        VIDEO_FMTP_STRIP_RE,
+        wanted,
+      ),
+    )
+    .join("");
 }
 
 export interface LinkHealth {

@@ -985,7 +985,53 @@ await describe("peer-to-peer screen sharing", { concurrency: 1 }, async () => {
           metrics.transceivers <= 4,
           `expected <= 4 transceivers on cycle ${String(cycle)}, got ${String(metrics.transceivers)}`,
         );
-        if (cycle === 1) cycle1Metrics = { mLines: metrics.mLines, transceivers: metrics.transceivers };
+        if (cycle === 1) {
+          cycle1Metrics = { mLines: metrics.mLines, transceivers: metrics.transceivers };
+          // Both m=audio sections on a mutual-share PC must negotiate stereo 256kbps Opus (no mono downmix on m=audio[1]).
+          const sdpAudit = await sharer.evaluate(() => {
+            const pc = (window as unknown as { __mutualPc?: RTCPeerConnection }).__mutualPc;
+            if (!pc) throw new Error("Missing pinned mutual PeerConnection");
+            const auditSdp = (sdp: string) => {
+              const sections = sdp.split(/(?=^m=)/m);
+              const audio = sections
+                .filter((s) => s.startsWith("m=audio"))
+                .map((sec) => {
+                  const pt = /^a=rtpmap:(\d+) opus\/48000\/2/im.exec(sec)?.[1] ?? "";
+                  const fmtp = pt ? new RegExp(`^a=fmtp:${pt} (.*)$`, "m").exec(sec)?.[1] ?? "" : "";
+                  return {
+                    hasStereo: /stereo=1/.test(fmtp) && /sprop-stereo=1/.test(fmtp),
+                    has256k: /maxaveragebitrate=256000/.test(fmtp),
+                    hasNoDtx: /usedtx=0/.test(fmtp),
+                  };
+                });
+              const video = sections
+                .filter((s) => s.startsWith("m=video"))
+                .map((sec) => /x-google-start-bitrate=\d+/.test(sec));
+              return { audio, video };
+            };
+            return {
+              local: auditSdp(pc.localDescription?.sdp ?? ""),
+              remote: auditSdp(pc.remoteDescription?.sdp ?? ""),
+            };
+          });
+          for (const [side, report] of [
+            ["local", sdpAudit.local],
+            ["remote", sdpAudit.remote],
+          ] as const) {
+            assert.equal(report.audio.length, 2, `expected 2 m=audio sections in ${side} mutual SDP`);
+            assert.equal(report.video.length, 2, `expected 2 m=video sections in ${side} mutual SDP`);
+            for (const [idx, sec] of report.audio.entries()) {
+              assert.deepEqual(
+                sec,
+                { hasStereo: true, has256k: true, hasNoDtx: true },
+                `${side} m=audio[${String(idx)}] missing stereo/256kbps/usedtx=0 Opus params`,
+              );
+            }
+            for (const [idx, hasStart] of report.video.entries()) {
+              assert.equal(hasStart, true, `${side} m=video[${String(idx)}] missing x-google-start-bitrate`);
+            }
+          }
+        }
         if (cycle === 5) cycle5Metrics = { mLines: metrics.mLines, transceivers: metrics.transceivers };
       }
 
