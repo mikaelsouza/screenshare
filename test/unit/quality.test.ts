@@ -86,6 +86,107 @@ describe("mungeOpusSdp", () => {
     const once = mungeOpusSdp(sdpWith("minptime=10"));
     expect(mungeOpusSdp(once)).toBe(once);
   });
+
+  it("munges every m=audio section independently in mutual-share SDPs (same PT, mixed fmtp, and distinct PTs)", () => {
+    const mutual = [
+      "v=0",
+      "o=- 1 2 IN IP4 127.0.0.1",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "a=rtpmap:96 H264/90000",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=sendonly",
+      "a=rtpmap:111 opus/48000/2",
+      "a=fmtp:111 minptime=10;useinbandfec=1",
+      "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "a=rtpmap:96 H264/90000",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=recvonly",
+      "a=rtpmap:111 opus/48000/2",
+      "a=fmtp:111 minptime=10;useinbandfec=1",
+      "",
+    ].join("\r\n");
+
+    const out = mungeOpusSdp(mutual);
+    const audioSections = out.split(/(?=^m=)/m).filter((s) => s.startsWith("m=audio"));
+    expect(audioSections).toHaveLength(2);
+    for (const sec of audioSections) {
+      const fmtp = fmtpOf(sec, "111") ?? "";
+      expect(fmtp).toContain("minptime=10");
+      expect(fmtp).toContain("useinbandfec=1");
+      expect(fmtp).toContain("stereo=1");
+      expect(fmtp).toContain("sprop-stereo=1");
+      expect(fmtp).toContain("maxaveragebitrate=256000");
+      expect(fmtp).toContain("maxplaybackrate=48000");
+      expect(fmtp).toContain("usedtx=0");
+    }
+    expect(mungeOpusSdp(out)).toBe(out);
+
+    // Mixed: first m=audio has fmtp, second m=audio has none (and uppercase OPUS + distinct PT).
+    const mixed = [
+      "v=0",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=rtpmap:111 opus/48000/2",
+      "a=fmtp:111 minptime=10;Stereo=0;USEDTX=1",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "a=rtpmap:111 OPUS/48000/2",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 112 128",
+      "a=rtpmap:112 opus/48000/2",
+      "a=rtpmap:128 opus/48000/2",
+      "",
+    ].join("\r\n");
+    const mixedOut = mungeOpusSdp(mixed);
+    const mixedSections = mixedOut.split(/(?=^m=)/m).filter((s) => s.startsWith("m=audio"));
+    expect(mixedSections).toHaveLength(3);
+    expect(fmtpOf(mixedSections[0]!, "111")).toBe(
+      "minptime=10;stereo=1;sprop-stereo=1;maxaveragebitrate=256000;maxplaybackrate=48000;usedtx=0",
+    );
+    expect(fmtpOf(mixedSections[1]!, "111")).toBe(
+      "stereo=1;sprop-stereo=1;maxaveragebitrate=256000;maxplaybackrate=48000;usedtx=0",
+    );
+    expect(fmtpOf(mixedSections[2]!, "112")).toBe(
+      "stereo=1;sprop-stereo=1;maxaveragebitrate=256000;maxplaybackrate=48000;usedtx=0",
+    );
+    expect(fmtpOf(mixedSections[2]!, "128")).toBeNull();
+    expect(mungeOpusSdp(mixedOut)).toBe(mixedOut);
+  });
+
+  it("ignores leading-zero PTs, non-canonical trailing rtpmap tokens, and uppercase attribute prefixes; handles empty fmtp, LF endings, and spaced keys", () => {
+    const leadingZero = [
+      "v=0",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 0111 111",
+      "a=rtpmap:0111 opus/48000/2",
+      "a=rtpmap:111 red/48000/2",
+      "a=fmtp:111 111/111",
+      "A=RTPMAP:112 OPUS/48000/2",
+      "a=rtpmap:113 opus/48000/2/3",
+      "a=rtpmap:114 opus/48000/2-custom",
+      "a=rtpmap:115 opus/48000/2 extra",
+      "",
+    ].join("\r\n");
+    expect(mungeOpusSdp(leadingZero)).toBe(leadingZero);
+
+    // Empty a=fmtp:111 without trailing space updates in place instead of inserting a duplicate.
+    const emptyFmtp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111\r\n";
+    const emptyOut = mungeOpusSdp(emptyFmtp);
+    expect(emptyOut.match(/^a=fmtp:111\b/gm)).toHaveLength(1);
+    expect(fmtpOf(emptyOut, "111")).toBe(
+      "stereo=1;sprop-stereo=1;maxaveragebitrate=256000;maxplaybackrate=48000;usedtx=0",
+    );
+
+    // Spaces around '=' in fmtp keys are stripped cleanly.
+    const spaced = sdpWith("stereo = 0; minptime=10; usedtx = 1");
+    expect(fmtpOf(mungeOpusSdp(spaced), "111")).toBe(
+      "minptime=10;stereo=1;sprop-stereo=1;maxaveragebitrate=256000;maxplaybackrate=48000;usedtx=0",
+    );
+
+    // Pure LF SDP keeps LF line endings (no injected \r\n).
+    const lfSdp = "v=0\nm=audio 9 UDP/TLS/RTP/SAVPF 111\na=rtpmap:111 opus/48000/2\na=sendonly\n";
+    const lfOut = mungeOpusSdp(lfSdp);
+    expect(lfOut).not.toContain("\r\n");
+    expect(lfOut).toContain("a=rtpmap:111 opus/48000/2\na=fmtp:111 stereo=1;");
+    expect(mungeOpusSdp(lfOut)).toBe(lfOut);
+  });
 });
 
 describe("mungeVideoSdp", () => {
@@ -172,6 +273,60 @@ describe("mungeVideoSdp", () => {
     expect(fmtpOf(out, "127")).toBe(`profile=0;x-google-start-bitrate=${DEFAULT_START_BITRATE_KBPS}`);
     expect(fmtpOf(out, "128")).toBeNull();
     expect(fmtpOf(out, "999")).toBeNull();
+  });
+
+  it("munges every m=video section independently even when one section has fmtp and another does not", () => {
+    const mutual = [
+      "v=0",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "a=rtpmap:96 VP8/90000",
+      "a=fmtp:96 x-google-start-bitrate=300",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 96",
+      "a=rtpmap:96 opus/48000/2",
+      "a=fmtp:96 minptime=10",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "a=rtpmap:96 VP8/90000",
+      "",
+    ].join("\r\n");
+    const out = mungeVideoSdp(mutual, 5000);
+    const sections = out.split(/(?=^m=)/m);
+    const videoSections = sections.filter((s) => s.startsWith("m=video"));
+    const audioSections = sections.filter((s) => s.startsWith("m=audio"));
+    expect(videoSections).toHaveLength(2);
+    expect(fmtpOf(videoSections[0]!, "96")).toBe("x-google-start-bitrate=5000");
+    expect(fmtpOf(videoSections[1]!, "96")).toBe("x-google-start-bitrate=5000");
+    // Audio section sharing PT 96 must stay untouched by video munging.
+    expect(fmtpOf(audioSections[0]!, "96")).toBe("minptime=10");
+    expect(mungeVideoSdp(out, 5000)).toBe(out);
+  });
+
+  it("validates startBitrateKbps and rejects leading-zero PTs, trailing rtpmap tokens, and empty fmtp duplicates", () => {
+    const badRtpmaps = [
+      "v=0",
+      "m=video 9 UDP/TLS/RTP/SAVPF 096 96 97 98 99 100",
+      "a=rtpmap:096 VP8/90000",
+      "a=rtpmap:96 rtx/90000",
+      "a=fmtp:96 apt=100",
+      "a=rtpmap:97 VP8/90000/2",
+      "a=rtpmap:98 H264/90000-ext",
+      "a=rtpmap:99 AV1/90000.5",
+      "a=rtpmap:100 VP9/90000 foo",
+      "",
+    ].join("\r\n");
+    expect(mungeVideoSdp(badRtpmaps)).toBe(badRtpmaps);
+
+    const basic = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\na=fmtp:96\r\n";
+    for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -500, 0, 0.4, 1e21, Number.MAX_VALUE]) {
+      expect(mungeVideoSdp(basic, invalid)).toBe(basic);
+    }
+    const rounded = mungeVideoSdp(basic, 4000.7);
+    expect(rounded.match(/^a=fmtp:96\b/gm)).toHaveLength(1);
+    expect(fmtpOf(rounded, "96")).toBe("x-google-start-bitrate=4001");
+
+    const spacedAndLf = "v=0\nm=video 9 UDP/TLS/RTP/SAVPF 45\na=rtpmap:45 AV1/90000\na=fmtp:45 profile=0;x-google-start-bitrate = 300\n";
+    const outSpaced = mungeVideoSdp(spacedAndLf, 4500);
+    expect(outSpaced).not.toContain("\r\n");
+    expect(fmtpOf(outSpaced, "45")).toBe("profile=0;x-google-start-bitrate=4500");
   });
 });
 
