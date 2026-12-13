@@ -70,10 +70,8 @@ function syncResumedPeer(
   const wasKnown = prevMemberIds.has(p.id) || prevMeshIds.has(p.id);
   tileCtrl.setName(p.id, p.name);
   session.members.set(p.id, { name: p.name, sharing: p.sharing, host: p.host === true });
-  if (tileView.getVideo(p.id)) {
-    tileView.updateTileLabel(p.id, p.name);
-    if (!p.sharing) tileView.removeTile(p.id);
-  }
+  if (tileView.getVideo(p.id)) tileView.updateTileLabel(p.id, p.name);
+  if (!p.sharing) tileView.removeTile(p.id);
   if (prevMeshIds.has(p.id)) activeMesh.setMemberSharing(p.id, p.sharing);
   else newPeers.push(p);
   if (!wasKnown && !popovers.wasRecentDeparture(p.id)) {
@@ -133,38 +131,43 @@ interface FreshWelcomeHooks {
   onViewerLinkFailed: () => void;
 }
 
-function handleFreshWelcome(
+function resetFreshWelcomeUi(
   ctx: RoomWiringContext,
-  code: string,
   selfIdFromServer: PeerId,
   peers: PeerInfo[],
-  room: RoomInfo,
-  hooks: FreshWelcomeHooks,
+  preserveSessionUi: boolean,
 ): void {
-  const { session, tileCtrl, popovers } = ctx.controllers;
-  const { tileView, health, chat } = ctx.views;
-  const { state, actions } = ctx;
-  state.getMesh()?.close();
-  health.clearAll();
-  tileCtrl.clearOutboundStats();
-  session.members.clear();
-  if (hooks.preserveSessionUi) {
+  const { tileCtrl, popovers } = ctx.controllers;
+  const { tileView, chat } = ctx.views;
+  const keepPausedIds = new Set<PeerId>();
+  if (preserveSessionUi) {
     const keepIds = new Set(peers.map((p) => p.id));
     keepIds.delete(selfIdFromServer);
     tileCtrl.pruneListening(keepIds);
-    for (const id of [...popovers.unreadPeerIds]) {
-      if (!keepIds.has(id)) popovers.removeUnread(id);
-    }
+    for (const p of peers) if (p.id !== selfIdFromServer && p.sharing && tileCtrl.isPaused(p.id)) keepPausedIds.add(p.id);
+    for (const id of [...popovers.unreadPeerIds]) if (!keepIds.has(id)) popovers.removeUnread(id);
   } else {
     tileCtrl.clearListening();
     popovers.resetRoom();
     chat.onFreshWelcome();
   }
-  session.selfId = null;
+  for (const id of tileView.videoPeerIds()) if (id !== SELF_TILE) tileView.removeTile(id, { preservePaused: keepPausedIds.has(id) });
+  tileCtrl.prunePaused(keepPausedIds);
+}
 
-  for (const id of tileView.videoPeerIds()) {
-    if (id !== SELF_TILE) tileView.removeTile(id);
-  }
+function handleFreshWelcome(
+  ctx: RoomWiringContext, code: string, selfIdFromServer: PeerId,
+  peers: PeerInfo[], room: RoomInfo, hooks: FreshWelcomeHooks,
+): void {
+  const { session, tileCtrl } = ctx.controllers;
+  const { tileView, health } = ctx.views;
+  const { state, actions } = ctx;
+  state.getMesh()?.close();
+  health.clearAll();
+  tileCtrl.clearOutboundStats();
+  session.members.clear();
+  session.selfId = null;
+  resetFreshWelcomeUi(ctx, selfIdFromServer, peers, hooks.preserveSessionUi);
   if (tileView.getVideo(SELF_TILE)) tileCtrl.setName(SELF_TILE, "You");
   session.isHost = room.host;
   session.roomLocked = room.locked;
@@ -173,11 +176,8 @@ function handleFreshWelcome(
   const newMesh = new Mesh(
     selfIdFromServer,
     {
-      iceServers: ICE_SERVERS,
-      preset: QUALITY_PRESETS[currentPreset()],
-      codec: currentCodec(),
-      degradation: currentDegradation(),
-      jitterBufferTargetMs: 150,
+      iceServers: ICE_SERVERS, preset: QUALITY_PRESETS[currentPreset()],
+      codec: currentCodec(), degradation: currentDegradation(), jitterBufferTargetMs: 150,
     },
     (to, data) => { state.getClient()?.sendLiveSignal(to, data); },
     {
@@ -191,14 +191,17 @@ function handleFreshWelcome(
         }
         tileView.applyAudio(peerId);
         tileView.startPlayback(video, peerId);
+        tileView.applyViewing(peerId);
         actions.syncViewState();
       },
-      onRemoteStreamGone: (peerId) => tileView.removeTile(peerId),
+      onRemoteStreamGone: (peerId) => {
+        const keepPaused = session.members.get(peerId)?.sharing === true && tileCtrl.isPaused(peerId);
+        tileView.removeTile(peerId, { preservePaused: keepPaused });
+        if (!keepPaused) newMesh.clearViewing(peerId);
+      },
       onConnectionState: (peerId, connState) => {
         if (connState === "connected") hooks.onLinkConnected();
-        if ((connState === "failed" || connState === "closed") && state.peerLeftTimers.has(peerId)) {
-          actions.teardownPeer(peerId);
-        }
+        if ((connState === "failed" || connState === "closed") && state.peerLeftTimers.has(peerId)) actions.teardownPeer(peerId);
         if (connState === "failed") console.warn(`[main] connection to ${peerId} failed`);
       },
       onViewerLinkFailed: () => hooks.onViewerLinkFailed(),
@@ -211,6 +214,7 @@ function handleFreshWelcome(
     tileCtrl.setName(p.id, p.name);
     session.members.set(p.id, { name: p.name, sharing: p.sharing, host: p.host === true });
     newMesh.addMember(p.id, p.sharing);
+    if (p.sharing && tileCtrl.isPaused(p.id)) newMesh.setViewing(p.id, false);
   }
   actions.setStatus(session.connectedRoomStatusText(code), "info");
   const cap = state.getCapture();
@@ -377,10 +381,10 @@ export function buildSignalingHandlers(
         code,
         [...session.members.values()].map((m) => m.name),
       );
+      if (!peer.sharing) tileView.removeTile(peer.id);
       const activeMesh = state.getMesh();
       if (activeMesh) {
         if (activeMesh.memberIds().includes(peer.id)) {
-          if (!peer.sharing) tileView.removeTile(peer.id);
           activeMesh.setMemberSharing(peer.id, peer.sharing);
           if (replaces === peer.id) activeMesh.reconnectPeerIfUnhealthy(peer.id);
         } else {

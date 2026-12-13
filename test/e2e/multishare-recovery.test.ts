@@ -640,4 +640,89 @@ void describe("multi-sharer recovery (real Chrome E2E)", () => {
       await closeAll();
     }
   });
+
+  void it("preserves viewer pause and send-side encoding pause across sharer PC replacement in a 3-peer room", async () => {
+    const { peers, closeAll } = await openRoom(["alice", "bob", "carol"]);
+    const [alice, bob, carol] = peers as [TestPeer, TestPeer, TestPeer];
+    try {
+      await startShare(alice);
+      await assertAllSeeSharers(peers, [alice], "pause-replace-init");
+
+      // Bob explicitly pauses Alice while Carol continues watching
+      await bob.page.evaluate(() => {
+        document.querySelector<HTMLButtonElement>(".tile:not(.tile-self) .tile-pause")?.click();
+      });
+
+      const waitAliceActiveCount = async (expectedActive: number, label: string): Promise<void> => {
+        const deadline = Date.now() + 10_000;
+        let last: boolean[] = [];
+        while (Date.now() < deadline) {
+          last = await alice.page.evaluate(() => {
+            const out: boolean[] = [];
+            for (const pc of window.__pcs) {
+              if (pc.signalingState === "closed") continue;
+              for (const tx of pc.getTransceivers()) {
+                if (tx.sender.track?.kind === "video") {
+                  out.push(tx.sender.getParameters().encodings?.[0]?.active !== false);
+                }
+              }
+            }
+            return out;
+          });
+          if (last.length === 2 && last.filter(Boolean).length === expectedActive) return;
+          await sleep(150);
+        }
+        assert.fail(`[${label}] expected ${expectedActive}/2 active senders on Alice, got ${JSON.stringify(last)}`);
+      };
+      await waitAliceActiveCount(1, "before-replace");
+
+      // Trigger sharer PC replacement via half-open WS drop while links report disconnected
+      const beforeReplace = await alice.page.evaluate(() => {
+        const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+        const pcCount = window.__pcs.length;
+        const welcomes = ctrl ? ctrl.getStats().welcomeSelfIds.length : 0;
+        for (const pc of window.__pcs) {
+          if (pc.signalingState === "closed") continue;
+          Object.defineProperty(pc, "connectionState", { configurable: true, get: () => "disconnected" });
+        }
+        ctrl?.halfOpenDrop();
+        return { pcCount, welcomes };
+      });
+
+      // Wait for Alice's resume welcome and two brand-new connected replacement PCs
+      const replaceDeadline = Date.now() + 12_000;
+      let replaced = false;
+      while (Date.now() < replaceDeadline) {
+        replaced = await alice.page.evaluate(({ prevPcs, prevWelcomes }) => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          const welcomes = ctrl ? ctrl.getStats().welcomeSelfIds.length : 0;
+          const connectedPcs = window.__pcs.filter((p) => p.signalingState !== "closed" && p.connectionState === "connected").length;
+          return welcomes > prevWelcomes && window.__pcs.length >= prevPcs + 2 && connectedPcs === 2;
+        }, { prevPcs: beforeReplace.pcCount, prevWelcomes: beforeReplace.welcomes });
+        if (replaced) break;
+        await sleep(150);
+      }
+      assert.equal(replaced, true, "expected Alice to replace and reconnect both PCs after half-open resume");
+
+      // Wait briefly to confirm Bob stays paused (1/2 active) while Carol keeps advancing frames
+      await waitAliceActiveCount(1, "after-replace");
+      const bobAfterReplace = await bob.page.evaluate(() => {
+        const tile = document.querySelector<HTMLElement>(".tile:not(.tile-self)");
+        const v = tile?.querySelector("video");
+        return { pausedAttr: tile?.dataset["paused"] ?? "", videoPaused: v?.paused ?? false };
+      });
+      assert.equal(bobAfterReplace.pausedAttr, "true", "Bob's tile must stay paused after sharer PC replacement");
+      assert.equal(bobAfterReplace.videoPaused, true, "Bob's video element must stay paused after sharer PC replacement");
+      await assertAllSeeSharers([alice, carol], [alice], "carol-still-live-after-replace", 10_000);
+
+      // Clicking Resume on Bob must immediately unpause Alice's encoder (2/2 active) and decode live frames
+      await bob.page.evaluate(() => {
+        document.querySelector<HTMLButtonElement>(".tile:not(.tile-self) .tile-pause")?.click();
+      });
+      await waitAliceActiveCount(2, "after-resume");
+      await assertAllSeeSharers(peers, [alice], "bob-resumed-live", 10_000);
+    } finally {
+      await closeAll();
+    }
+  });
 });

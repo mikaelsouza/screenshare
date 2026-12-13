@@ -51,6 +51,7 @@ export class PeerLink {
   private readonly pendingIce = new PendingIceBuffer();
   private remoteSessionId: string | null = null;
   private captureGeneration = 0;
+  private activeAttachGen: number | null = null;
   private remoteStream: MediaStream | null = null;
   private readonly watchdog: LinkStallWatchdog;
   readonly selfId: PeerId;
@@ -86,9 +87,11 @@ export class PeerLink {
       peerId,
       polite: this.polite,
       isClosed: () => this.closed,
+      canAcceptRemoteViewing: () => this.isSending || this.activeAttachGen === this.captureGeneration,
       onRemoteClosed: () => this.budget.onRemoteClosed(),
       onRemoteViewingChange: (want, changed) => {
-        void this.enqueueMedia(() => this.setSenderActive(want));
+        const gen = this.captureGeneration;
+        void this.enqueueMedia(() => (this.isStale(gen) ? Promise.resolve() : this.setSenderActive(want)));
         if (changed) this.budget.onRemoteViewingChange(want);
       },
     });
@@ -412,6 +415,7 @@ export class PeerLink {
 
   attachCapture(capture: CaptureResult, ensureControl = false): Promise<void> {
     const gen = ++this.captureGeneration;
+    this.activeAttachGen = gen;
     this.attachingCount++;
     if (ensureControl) this.ensureControlChannel();
     return Promise.race([
@@ -476,8 +480,12 @@ export class PeerLink {
       this.syncWatchdog();
     } catch (err) {
       // A link closed or superseded during setup can reject pending replaceTrack / setParameters calls.
-      if (!this.isStale(gen)) throw err;
+      if (!this.isStale(gen)) {
+        if (!this.isSending) this.controlChannel.resetRemoteViewing();
+        throw err;
+      }
     } finally {
+      if (this.activeAttachGen === gen) this.activeAttachGen = null;
       this.attachingCount--;
       this.flushPendingOffer();
     }
@@ -513,7 +521,9 @@ export class PeerLink {
 
   detachCapture(): Promise<void> {
     this.captureGeneration++;
+    this.activeAttachGen = null;
     this.isSending = false;
+    this.controlChannel.resetRemoteViewing();
     this.syncWatchdog();
     return Promise.race([
       this.enqueueMedia(() => this.runDetachCapture()),
@@ -543,6 +553,10 @@ export class PeerLink {
     this.controlChannel.requestRemoteVideo(want);
   }
 
+  clearDesiredRemoteVideo(): void {
+    this.controlChannel.clearDesiredView();
+  }
+
   /**
    * Send-side pausing. The largest single bandwidth lever available: a lone sharer in
    * an 8-person room needs ~56 Mbps up at the 8 Mbps presets (~84 Mbps at the default),
@@ -568,6 +582,7 @@ export class PeerLink {
     this.offerPending = false;
     this.pendingIce.clear();
     this.captureGeneration++;
+    this.activeAttachGen = null;
     this.isSending = false;
     this.remoteStream = null;
     this.watchdog.close();

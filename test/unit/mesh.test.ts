@@ -3736,6 +3736,7 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       expect(mesh.isPeerViewing("bob")).toBe(true);
 
       // Queue outbound desiredView and replace oldCh with incoming remote newCh (alice is polite)
+      mesh.setMemberSharing("bob", true);
       mesh.setViewing("bob", false);
       const newCh = new FakeDataChannel("control");
       newCh.readyState = "connecting";
@@ -4007,8 +4008,10 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       // flushViewRequest send failure logs warning
       warnSpy.mockClear();
       supersedingDc.send = () => { throw new Error("dc-send-fail"); };
+      mesh.setMemberSharing("bob", true);
       mesh.setViewing("bob", false);
       expect(warnSpy).toHaveBeenCalledWith("[mesh] could not send view state to bob", expect.any(Error));
+      mesh.setMemberSharing("bob", false);
 
       // setSenderActive setParameters failure logs warning; empty encodings is a safe no-op
       warnSpy.mockClear();
@@ -4521,6 +4524,137 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       mesh.addMember("post-close-sharer", true);
       mesh.reconcileAfterResume();
       expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("persists desiredViewing across link replacement, blocks non-sharing/closed setViewing, and isolates activeAttachGen across detachCapture and failed attaches", async () => {
+    vi.useFakeTimers();
+    try {
+      const cb = makeCb();
+      const viewer = new Mesh("viewer-a", opts, () => {}, cb);
+      viewer.addMember("sharer-b", true);
+      viewer.addMember("idle-c", false);
+
+      // 1. Non-sharing member and ghost peer ignore setViewing (no leak onto future share!)
+      viewer.setViewing("idle-c", false);
+      viewer.setViewing("ghost-d", false);
+      viewer.setMemberSharing("idle-c", true);
+      await viewer.handleSignal("idle-c", { k: "offer", sdp: sdpWithSid("sid-c-1", 3, true) });
+      const dcC = new FakeDataChannel("control");
+      (viewer.getConnection("idle-c") as unknown as FakeRTCPeerConnection).ondatachannel?.({ channel: dcC });
+      expect(dcC.sent).toEqual([]);
+
+      // 2. Early setViewing(false) before link exists persists across initial link + replaceLinkForOffer (new SID) + handleRemoteClosed
+      viewer.setViewing("sharer-b", false);
+      await viewer.handleSignal("sharer-b", { k: "offer", sdp: sdpWithSid("sid-b-1", 3, true) });
+      const dcB1 = new FakeDataChannel("control");
+      (viewer.getConnection("sharer-b") as unknown as FakeRTCPeerConnection).ondatachannel?.({ channel: dcB1 });
+      expect(dcB1.sent).toEqual([JSON.stringify({ c: "view", want: false })]);
+
+      // Replace link via fresh offer with new SID -> new PeerLink immediately sends want:false
+      await viewer.handleSignal("sharer-b", { k: "offer", sdp: sdpWithSid("sid-b-2", 3, true) });
+      const dcB2 = new FakeDataChannel("control");
+      (viewer.getConnection("sharer-b") as unknown as FakeRTCPeerConnection).ondatachannel?.({ channel: dcB2 });
+      expect(dcB2.sent).toEqual([JSON.stringify({ c: "view", want: false })]);
+
+      // clearViewing clears both map and channel desiredView
+      viewer.clearViewing("sharer-b");
+      await viewer.handleSignal("sharer-b", { k: "offer", sdp: sdpWithSid("sid-b-3", 3, true) });
+      const dcB3 = new FakeDataChannel("control");
+      (viewer.getConnection("sharer-b") as unknown as FakeRTCPeerConnection).ondatachannel?.({ channel: dcB3 });
+      expect(dcB3.sent).toEqual([]);
+
+      // 3. Mutual share: setMemberSharing(false) clears desiredViewing + open channel desiredView; setViewing while non-sharing does not transmit on open DC
+      await viewer.setCapture(makeCapture());
+      viewer.setViewing("sharer-b", false);
+      viewer.setMemberSharing("sharer-b", false);
+      const pcMutual = viewer.getConnection("sharer-b") as unknown as FakeRTCPeerConnection;
+      const dcAfterStop = new FakeDataChannel("control");
+      dcAfterStop.readyState = "connecting";
+      pcMutual.ondatachannel?.({ channel: dcAfterStop });
+      viewer.setViewing("sharer-b", false); // sharer-b is NOT sharing -> must not buffer or send!
+      dcAfterStop.readyState = "open";
+      dcAfterStop.onopen?.();
+      expect(dcAfterStop.sent).toEqual([]);
+
+      // 4. PeerLink activeAttachGen: late want:false during cancelled attachCapture or after detachCapture MUST NOT freeze Share #2
+      viewer.setMemberSharing("sharer-b", true);
+      let releaseFirstSetParams!: () => void;
+      const vSender = pcMutual.transceivers[0]!.sender;
+      const origSetParams = vSender.setParameters.bind(vSender);
+      let blockNext = true;
+      vi.spyOn(vSender, "setParameters").mockImplementation(async (params) => {
+        if (blockNext) {
+          blockNext = false;
+          await new Promise<void>((r) => { releaseFirstSetParams = r; });
+        }
+        return origSetParams(params);
+      });
+
+      await viewer.setCapture(null);
+      // Late stray want:false while idle -> ignored
+      dcAfterStop.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      expect(viewer.isPeerViewing("sharer-b")).toBe(true);
+
+      // Start attachCapture #1 (blocked inside setParameters), cancel with setCapture(null), then deliver late want:false while attachingCount is still > 0
+      const pAttach1 = viewer.setCapture(makeCapture());
+      await vi.advanceTimersByTimeAsync(1);
+      const pDetach1 = viewer.setCapture(null);
+      dcAfterStop.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      releaseFirstSetParams();
+      await Promise.all([pAttach1, pDetach1]);
+      expect(viewer.isPeerViewing("sharer-b")).toBe(true);
+
+      // Failed non-stale attachCapture while !isSending resets remoteWantsVideo back to true
+      let releaseFail!: () => void;
+      const replaceSpy = vi.spyOn(vSender, "replaceTrack").mockImplementationOnce(async () => {
+        await new Promise<void>((r) => { releaseFail = r; });
+        throw new Error("transient-encoder-error");
+      });
+      const pFail = viewer.setCapture(makeCapture());
+      await vi.advanceTimersByTimeAsync(1);
+      // Pause arrives mid-attach before encoder fails
+      dcAfterStop.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      expect(viewer.isPeerViewing("sharer-b")).toBe(false);
+      releaseFail();
+      await expect(pFail).rejects.toThrow("transient-encoder-error");
+      replaceSpy.mockRestore();
+      expect(viewer.isPeerViewing("sharer-b")).toBe(true);
+
+      // Subsequent healthy share starts active:true (not poisoned)
+      await viewer.setCapture(makeCapture());
+      expect(viewer.isPeerViewing("sharer-b")).toBe(true);
+      expect(vSender.getParameters().encodings?.[0]?.active).toBe(true);
+
+      // 5. Cross-generation queued setSenderActive(false) behind stalled reapplyEncoding is skipped after detach->attach
+      let releaseReapply!: () => void;
+      let stallReapply = true;
+      const recordedActives: Array<boolean | undefined> = [];
+      vi.spyOn(vSender, "setParameters").mockImplementation(async (params) => {
+        if (stallReapply) {
+          stallReapply = false;
+          await new Promise<void>((r) => { releaseReapply = r; });
+        }
+        recordedActives.push(params.encodings?.[0]?.active);
+        return origSetParams(params);
+      });
+      const pReapply = viewer.setPreset({ label: "720p60", width: 1280, height: 720, frameRate: 60, maxBitrate: 12_000_000 });
+      await vi.advanceTimersByTimeAsync(1);
+      dcAfterStop.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      const pStop = viewer.setCapture(null);
+      const pRestart = viewer.setCapture(makeCapture());
+      releaseReapply();
+      await Promise.all([pReapply, pStop, pRestart]);
+      expect(viewer.isPeerViewing("sharer-b")).toBe(true);
+      expect(vSender.getParameters().encodings?.[0]?.active).toBe(true);
+      expect(recordedActives).not.toContain(false);
+
+      // Closed mesh ignores setViewing
+      viewer.close();
+      viewer.setViewing("sharer-b", false);
+      expect(viewer.peers()).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

@@ -66,11 +66,11 @@ export class TileController {
     if (entry) entry.hidden = hidden;
   }
 
-  unregisterTile(peerId: PeerId): { clearedFocus: boolean } {
+  unregisterTile(peerId: PeerId, preservePaused = false): { clearedFocus: boolean } {
     this.registeredTiles.delete(peerId);
     this.statsOpenPeers.delete(peerId);
     this.onScreenPeers.delete(peerId);
-    this.pausedPeers.delete(peerId);
+    if (!preservePaused) this.pausedPeers.delete(peerId);
     if (this.focused === peerId) {
       this.focused = null;
       return { clearedFocus: true };
@@ -250,6 +250,12 @@ export class TileController {
         this.listeningMap.delete(id);
         this.peerNames.delete(id);
       }
+    }
+  }
+
+  prunePaused(keepIds: ReadonlySet<PeerId>): void {
+    for (const id of [...this.pausedPeers]) {
+      if (!keepIds.has(id)) this.pausedPeers.delete(id);
     }
   }
 

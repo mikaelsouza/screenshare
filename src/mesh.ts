@@ -48,6 +48,7 @@ export class Mesh {
    * other's IP for no reason.
    */
   private readonly members = new Map<PeerId, { sharing: boolean }>();
+  private readonly desiredViewing = new Map<PeerId, boolean>();
   private readonly retiredRemoteSids = new Map<PeerId, string[]>();
   private readonly replaceState = new Map<PeerId, ReplaceTracker>();
   private readonly missingViewerTimers = new Map<PeerId, ReturnType<typeof setTimeout>>();
@@ -103,6 +104,8 @@ export class Mesh {
         onViewerFailed: () => this.handleViewerLinkFailed(peerId, link),
       },
     );
+    const desired = this.desiredViewing.get(peerId);
+    if (desired !== undefined) link.requestRemoteVideo(desired);
     return link;
   }
 
@@ -128,9 +131,7 @@ export class Mesh {
 
   private clearMissingViewerTimer(peerId: PeerId): void {
     const timer = this.missingViewerTimers.get(peerId);
-    if (timer === undefined) return;
-    clearTimeout(timer);
-    this.missingViewerTimers.delete(peerId);
+    if (timer !== undefined) { clearTimeout(timer); this.missingViewerTimers.delete(peerId); }
   }
 
   private clearAllMissingViewerTimers(): void {
@@ -157,29 +158,19 @@ export class Mesh {
     }
   }
 
-  private isRetiredRemoteSid(peerId: PeerId, sid: string): boolean {
-    return this.retiredRemoteSids.get(peerId)?.includes(sid) === true;
-  }
+  private isRetiredRemoteSid(peerId: PeerId, sid: string): boolean { return this.retiredRemoteSids.get(peerId)?.includes(sid) === true; }
 
   private clearReplaceTimer(peerId: PeerId): void {
     const tracker = this.replaceState.get(peerId);
-    if (tracker?.timer) {
-      clearTimeout(tracker.timer);
-      tracker.timer = null;
-    }
+    if (tracker?.timer) { clearTimeout(tracker.timer); tracker.timer = null; }
   }
 
   private onLinkConnected(peerId: PeerId): void {
     const tracker = this.replaceState.get(peerId);
-    if (!tracker) return;
-    this.clearReplaceTimer(peerId);
-    tracker.consecutive = 0;
+    if (tracker) { this.clearReplaceTimer(peerId); tracker.consecutive = 0; }
   }
 
-  private resetReplaceState(peerId: PeerId): void {
-    this.clearReplaceTimer(peerId);
-    this.replaceState.delete(peerId);
-  }
+  private resetReplaceState(peerId: PeerId): void { this.clearReplaceTimer(peerId); this.replaceState.delete(peerId); }
 
   private closeAndRetireLink(peerId: PeerId, link: PeerLink, skipRetireSid: string | null = null): void {
     const prevSid = link.getRemoteSessionId();
@@ -188,9 +179,7 @@ export class Mesh {
     if (this.links.get(peerId) === link) this.links.delete(peerId);
   }
 
-  private canRecreateLink(peerId: PeerId): boolean {
-    return !this.closed && this.members.has(peerId) && this.capture !== null && !this.links.has(peerId);
-  }
+  private canRecreateLink(peerId: PeerId): boolean { return !this.closed && this.members.has(peerId) && this.capture !== null && !this.links.has(peerId); }
 
   private consumeReplaceBudget(peerId: PeerId): { allowed: boolean; delayMs: number; tracker: ReplaceTracker } {
     const now = Date.now();
@@ -294,6 +283,7 @@ export class Mesh {
   removePeer(peerId: PeerId): void {
     this.resetReplaceState(peerId);
     this.clearMissingViewerTimer(peerId);
+    this.desiredViewing.delete(peerId);
     const link = this.links.get(peerId);
     if (!link) return;
     this.closeAndRetireLink(peerId, link);
@@ -331,6 +321,7 @@ export class Mesh {
 
   removeMember(peerId: PeerId): void {
     this.members.delete(peerId);
+    this.desiredViewing.delete(peerId);
     this.retiredRemoteSids.delete(peerId);
     this.peerSignalQueues.delete(peerId);
     this.removePeer(peerId);
@@ -342,6 +333,7 @@ export class Mesh {
     if (!m) return;
     const wasSharing = m.sharing;
     m.sharing = sharing;
+    if (!sharing) this.desiredViewing.delete(peerId);
     // Starting to share is not a reason to connect from here: their offer does that.
     if (!this.wantsLink(peerId)) {
       this.removePeer(peerId);
@@ -354,7 +346,9 @@ export class Mesh {
     } else if (!sharing && this.capture !== null) {
       // If we recreated a link before peer-state(false) arrived, the polite side
       // deferred control channel creation to them — open it now if SDP has no control section.
-      this.links.get(peerId)?.ensureControlChannel();
+      const link = this.links.get(peerId);
+      link?.ensureControlChannel();
+      link?.clearDesiredRemoteVideo();
     }
   }
 
@@ -572,56 +566,44 @@ export class Mesh {
   }
 
   setViewing(peerId: PeerId, viewing: boolean): void {
+    if (this.closed) return;
+    const member = this.members.get(peerId);
+    if (!(member ? member.sharing : this.links.has(peerId))) return;
+    this.desiredViewing.set(peerId, viewing);
     this.links.get(peerId)?.requestRemoteVideo(viewing);
   }
 
-  /**
-   * Change quality for every peer without renegotiating.
-   */
+  clearViewing(peerId: PeerId): void {
+    this.desiredViewing.delete(peerId);
+    this.links.get(peerId)?.clearDesiredRemoteVideo();
+  }
+
+  /** Change quality for every peer without renegotiating. */
   async setPreset(preset: QualityPreset): Promise<void> {
     this.opts.preset = preset;
     await Promise.all([...this.links.values()].map((l) => l.reapplyEncoding()));
   }
 
-  /**
-   * Change stream degradation priority for every peer without renegotiating.
-   */
+  /** Change stream degradation priority for every peer without renegotiating. */
   async setDegradation(degradation: DegradationMode): Promise<void> {
     this.opts.degradation = degradation;
     await Promise.all([...this.links.values()].map((l) => l.reapplyEncoding()));
   }
 
-  /**
-   * Change preferred video codec for every peer and renegotiate active links in place.
-   */
+  /** Change preferred video codec for every peer and renegotiate active links in place. */
   setCodec(codec: CodecName): void {
     this.opts.codec = codec;
     for (const link of this.links.values()) link.reapplyCodec(codec);
   }
 
-  /**
-   * Whether the peer is currently requesting video frames over the control channel.
-   */
-  isPeerViewing(peerId: PeerId): boolean {
-    return this.links.get(peerId)?.isRemoteViewing === true;
-  }
-
-  getConnection(peerId: PeerId): RTCPeerConnection | undefined {
-    return this.links.get(peerId)?.pc;
-  }
-
-  peers(): PeerId[] {
-    return [...this.links.keys()];
-  }
-
-  memberIds(): PeerId[] {
-    return [...this.members.keys()];
-  }
+  /** Whether the peer is currently requesting video frames over the control channel. */
+  isPeerViewing(peerId: PeerId): boolean { return this.links.get(peerId)?.isRemoteViewing === true; }
+  getConnection(peerId: PeerId): RTCPeerConnection | undefined { return this.links.get(peerId)?.pc; }
+  peers(): PeerId[] { return [...this.links.keys()]; }
+  memberIds(): PeerId[] { return [...this.members.keys()]; }
 
   hasConnectedLink(peerId: PeerId): boolean {
-    const link = this.links.get(peerId);
-    if (!link) return false;
-    const state = link.connectionState;
+    const state = this.links.get(peerId)?.connectionState;
     return state === "connected" || state === "connecting";
   }
 
@@ -633,6 +615,7 @@ export class Mesh {
     this.closed = true;
     this.clearAllMissingViewerTimers();
     for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
+    this.desiredViewing.clear();
     this.retiredRemoteSids.clear();
     this.peerSignalQueues.clear();
     for (const l of this.links.values()) l.close();
