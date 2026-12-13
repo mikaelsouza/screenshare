@@ -79,6 +79,7 @@ export class Mesh {
       getActiveViewerCount: () => this.activeViewerCount(),
       onRemoteViewingChange: (want) => this.syncSendingBudgets(want ? undefined : peerId),
       isRemoteSharing: () => this.members.get(peerId)?.sharing === true,
+      isLocalSharing: () => this.capture !== null,
       onRemoteClosed: () => this.handleRemoteClosed(peerId, link),
       onStalled: () => this.handleLinkStalled(peerId, link),
       onViewerFailed: () => this.handleViewerLinkFailed(peerId, link),
@@ -344,14 +345,19 @@ export class Mesh {
       // If the link stayed open while they stopped and resumed via replaceTrack,
       // ontrack will not fire again — re-emit the retained stream so the UI remounts the tile.
       const link = this.links.get(peerId);
-      if (link) link.reemitRemoteStream();
-      else if (this.capture === null) this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
+      if (link) {
+        link.syncWatchdog();
+        link.reemitRemoteStream();
+      } else if (this.capture === null) {
+        this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
+      }
     } else if (!sharing && this.capture !== null) {
       // If we recreated a link before peer-state(false) arrived, the polite side
       // deferred control channel creation to them — open it now if SDP has no control section.
       const link = this.links.get(peerId);
       link?.ensureControlChannel();
       link?.clearDesiredRemoteVideo();
+      link?.syncWatchdog();
     }
   }
 
