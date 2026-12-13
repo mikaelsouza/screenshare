@@ -1207,6 +1207,117 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
     }
   });
 
+  await it("keeps the lobby card vertically centered on tall screens and safely scrollable without top clipping on short viewports", async () => {
+    if (!browser) throw new Error("Browser not initialized");
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    try {
+      await ctx.addInitScript(INSTRUMENT);
+      const page = await ctx.newPage();
+      await page.goto(BASE_URL);
+      await page.waitForSelector("#lobby:not([hidden])");
+
+      // Tall viewport with 0 recent rooms: card stays vertically centered inside #lobby.
+      const tallMetrics = await page.evaluate(() => {
+        const lobby = document.getElementById("lobby")!.getBoundingClientRect();
+        const card = document.querySelector(".lobby-card")!.getBoundingClientRect();
+        return {
+          topGap: card.top - lobby.top,
+          bottomGap: lobby.bottom - card.bottom,
+        };
+      });
+      assert.ok(
+        Math.abs(tallMetrics.topGap - tallMetrics.bottomGap) <= 2,
+        `expected centered lobby card on 1280x720, got topGap=${String(tallMetrics.topGap)} bottomGap=${String(tallMetrics.bottomGap)}`,
+      );
+
+      // Seed 5 saved recent rooms + an inline lobby error to make .lobby-card taller than short viewports.
+      await page.evaluate(() => {
+        const now = Date.now();
+        const codes = ["ABCD2345", "EFGH6789", "JKMN2345", "NPQR6789", "STUV2345"];
+        const entries = codes.map((roomCode, i) => ({
+          code: roomCode,
+          password: "PASSWORD12345678",
+          role: i % 2 === 0 ? "host" : "guest",
+          label: `Saved Room #${i + 1}`,
+          peerNames: ["Alice", "Bob", "Carol"],
+          lastJoinedAt: now - i * 3600_000,
+        }));
+        localStorage.setItem("recent-rooms", JSON.stringify(entries));
+        window.dispatchEvent(new StorageEvent("storage", { key: "recent-rooms" }));
+      });
+      await page.fill("#room-code", "BAD");
+      await page.click("#join");
+      await waitFor(
+        page,
+        () =>
+          document.querySelectorAll(".recent-room-row").length >= 3 &&
+          (document.getElementById("lobby-error")?.textContent ?? "").length > 0,
+        { label: "saved recent rooms and inline error to render in lobby" },
+      );
+
+      for (const [width, height] of [
+        [900, 600],
+        [390, 540],
+        [360, 640],
+      ] as Array<[number, number]>) {
+        await page.setViewportSize({ width, height });
+        const topCheck = await page.evaluate(() => {
+          const lobby = document.getElementById("lobby")!;
+          lobby.scrollTop = 0;
+          const header = document.querySelector("header.app-bar")!.getBoundingClientRect();
+          const card = document.querySelector(".lobby-card")!.getBoundingClientRect();
+          const title = document.querySelector(".lobby-card h2")!;
+          const titleRect = title.getBoundingClientRect();
+          const nameInput = document.getElementById("display-name")!;
+          const nameRect = nameInput.getBoundingClientRect();
+          const hitTitle = document.elementFromPoint(titleRect.left + 12, titleRect.top + titleRect.height / 2);
+          const hitName = document.elementFromPoint(nameRect.left + 12, nameRect.top + nameRect.height / 2);
+          return {
+            headerBottom: header.bottom,
+            cardTop: card.top,
+            titleTop: titleRect.top,
+            nameTop: nameRect.top,
+            titleClickable: Boolean(hitTitle && (hitTitle === title || title.contains(hitTitle))),
+            nameClickable: Boolean(hitName && (hitName === nameInput || nameInput.contains(hitName))),
+            overflowX: document.documentElement.scrollWidth - window.innerWidth,
+          };
+        });
+        assert.ok(
+          topCheck.cardTop >= topCheck.headerBottom - 0.5,
+          `lobby-card top clipped behind header at ${String(width)}x${String(height)}: cardTop=${String(topCheck.cardTop)} < headerBottom=${String(topCheck.headerBottom)}`,
+        );
+        assert.ok(topCheck.titleTop >= topCheck.headerBottom, `lobby heading clipped at ${String(width)}x${String(height)}`);
+        assert.ok(topCheck.nameTop >= topCheck.headerBottom, `display-name clipped at ${String(width)}x${String(height)}`);
+        assert.equal(topCheck.titleClickable, true, `lobby heading obstructed at ${String(width)}x${String(height)}`);
+        assert.equal(topCheck.nameClickable, true, `display-name obstructed at ${String(width)}x${String(height)}`);
+        assert.ok(topCheck.overflowX <= 0, `horizontal overflow at ${String(width)}x${String(height)}: +${String(topCheck.overflowX)}px`);
+
+        // Scrolling #lobby to the bottom must cleanly reveal #recent-rooms-clear inside the viewport.
+        const bottomCheck = await page.evaluate(() => {
+          const lobby = document.getElementById("lobby")!;
+          lobby.scrollTop = lobby.scrollHeight;
+          const clearBtn = document.getElementById("recent-rooms-clear")!;
+          const rect = clearBtn.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return {
+            bottom: rect.bottom,
+            vh: window.innerHeight,
+            clickable: Boolean(hit && (hit === clearBtn || clearBtn.contains(hit))),
+          };
+        });
+        assert.ok(
+          bottomCheck.bottom <= bottomCheck.vh + 1,
+          `#recent-rooms-clear stayed clipped below viewport after scrolling at ${String(width)}x${String(height)}`,
+        );
+        assert.equal(bottomCheck.clickable, true, `#recent-rooms-clear not clickable at bottom at ${String(width)}x${String(height)}`);
+      }
+
+      assert.deepEqual(await page.evaluate(() => window.__csp), [], "lobby test hit a CSP violation");
+    } finally {
+      await ctx.close();
+    }
+  });
+
   await it("raised no CSP or Trusted Types violation on any page", async () => {
     const pages: Array<[string, Page]> = [
       ["host", host],
