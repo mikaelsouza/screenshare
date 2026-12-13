@@ -1,5 +1,6 @@
 import type { ServerMessage } from "@shared/protocol";
 import {
+  ACTIVE_HOST_ID_KEY,
   CLAIMED_KEY,
   CREATOR_HOST_KEY,
   DENY_KEY,
@@ -141,6 +142,7 @@ async function expireRoom(host: RoomLifecycleHost, exceptWs?: WebSocket): Promis
       att.host = false;
       att.creatorHost = false;
       delete att.rejoinHash;
+      delete att.prevRejoinHashes;
       try {
         s.serializeAttachment(att);
       } catch {
@@ -177,6 +179,7 @@ async function resetEmptySessionState(
     PROMOTED_HOST_KEY,
     HOST_GONE_KEY,
     HOST_PROMOTED_KEY,
+    ACTIVE_HOST_ID_KEY,
     ...(revokeLegacyPromotedHost ? [HOST_KEY] : []),
   ]);
   await host.ctx.storage.put({
@@ -408,6 +411,7 @@ async function promoteCandidateOnAlarm(
     [HOST_KEY]: newHostHash,
     [PROMOTED_HOST_KEY]: promotedRecord,
     [HOST_PROMOTED_KEY]: true,
+    [ACTIVE_HOST_ID_KEY]: candidate.att.id,
   });
   await host.ctx.storage.delete([EMPTY_SINCE_KEY, HOST_GONE_KEY, SESSION_CLEANED_KEY]);
   await scheduleAlarm(host, occupiedAlarmInput(now, true, undefined, creatorCap));

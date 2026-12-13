@@ -1101,6 +1101,112 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
     }
   });
 
+  await it("refuses a stale offline host tab background auto-reconnect instead of evicting an active host tab", async () => {
+    if (!browser) throw new Error("Browser not initialized");
+    const ctxAlice = await browser.newContext();
+    const ctxBob = await browser.newContext();
+    try {
+      await ctxAlice.addInitScript(INSTRUMENT);
+      await ctxAlice.addInitScript(() => {
+        const sockets: WebSocket[] = [];
+        let blockUntil = 0;
+        const NativeWS = window.WebSocket;
+        const WrappedWS = function (this: WebSocket, url: string | URL, protocols?: string | string[]) {
+          const ws = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
+          sockets.push(ws);
+          if (Date.now() < blockUntil) {
+            queueMicrotask(() => {
+              try { ws.close(); } catch { /* ignore */ }
+            });
+          }
+          const origSend = ws.send.bind(ws);
+          ws.send = (data: Parameters<WebSocket["send"]>[0]): void => {
+            if (Date.now() < blockUntil) return;
+            origSend(data);
+          };
+          return ws;
+        } as unknown as typeof WebSocket;
+        WrappedWS.prototype = NativeWS.prototype;
+        Object.setPrototypeOf(WrappedWS, NativeWS);
+        window.WebSocket = WrappedWS;
+        Reflect.set(window, "__dropTabWs", (ms: number): number => {
+          blockUntil = Date.now() + ms;
+          let count = 0;
+          for (const s of sockets) {
+            if (s.readyState <= WebSocket.OPEN) {
+              count++;
+              try { s.close(); } catch { /* ignore */ }
+            }
+          }
+          return count;
+        });
+      });
+      await ctxBob.addInitScript(INSTRUMENT);
+
+      const tab1 = await ctxAlice.newPage();
+      const bob = await ctxBob.newPage();
+
+      await tab1.goto(BASE_URL);
+      await tab1.fill("#display-name", "Alice");
+      await tab1.click("#create");
+      await waitFor(tab1, inRoom, { label: "host tab1 creates room" });
+      const freshInvite = await readHostInvite(tab1);
+
+      await bob.goto(BASE_URL);
+      await bob.fill("#display-name", "Bob");
+      await joinWith(bob, freshInvite);
+      await waitFor(bob, inRoom, { label: "bob joins host room" });
+      await bob.click("#share");
+      await framesGrow(tab1, "tab1 receives bob stream before offline blip");
+
+      // Tab 1 suffers a brief WebSocket drop and enters SignalingClient background auto-reconnect (resume: true).
+      const dropped = await tab1.evaluate(() => {
+        const fn = Reflect.get(window, "__dropTabWs") as ((ms: number) => number) | undefined;
+        return fn ? fn(3000) : 0;
+      });
+      assert.ok(dropped >= 1, "expected tab1 to have an open WebSocket to drop");
+      await waitFor(
+        tab1,
+        () => {
+          const text = document.getElementById("status")?.textContent ?? "";
+          return text.includes("Connection closed") || text.includes("Connection connecting");
+        },
+        { label: "tab1 enters background auto-reconnect", timeout: 10_000 },
+      );
+
+      // User opens Tab 2 in the same browser profile (shares localStorage host-rooms) -> Tab 2 becomes active host.
+      const tab2 = await ctxAlice.newPage();
+      await tab2.goto(`${BASE_URL}/#${freshInvite}`);
+      await waitFor(tab2, inRoom, { label: "host tab2 enters room" });
+      await openRoster(tab2);
+      await waitFor(tab2, () => !document.getElementById("lock-btn")?.hidden, {
+        label: "tab2 has host controls",
+      });
+      await framesGrow(tab2, "tab2 receives bob stream");
+
+      // Tab 1's background auto-reconnect fires once the 1.8s outage clears -> MUST be refused, leaving Tab 2 live.
+      await waitFor(
+        tab1,
+        () =>
+          document.getElementById("lobby")?.hidden === false &&
+          (document.getElementById("lobby-error")?.textContent ?? "").includes("another tab"),
+        { label: "stale tab1 refused back to lobby with session-replaced message", timeout: 15_000 },
+      );
+
+      // Tab 2 stays live in room as host and continues decoding video frames from Bob.
+      const tab2InRoom = await tab2.evaluate(inRoom);
+      assert.equal(tab2InRoom, true, "active host tab2 must remain in room after stale tab1 auto-reconnect");
+      await framesGrow(tab2, "tab2 continues receiving bob stream undisturbed");
+
+      assert.deepEqual(await tab1.evaluate(() => window.__csp), [], "tab1 hit a CSP violation");
+      assert.deepEqual(await tab2.evaluate(() => window.__csp), [], "tab2 hit a CSP violation");
+      assert.deepEqual(await bob.evaluate(() => window.__csp), [], "bob hit a CSP violation");
+    } finally {
+      await ctxAlice.close();
+      await ctxBob.close();
+    }
+  });
+
   await it("raised no CSP or Trusted Types violation on any page", async () => {
     const pages: Array<[string, Page]> = [
       ["host", host],

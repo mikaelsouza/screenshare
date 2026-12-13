@@ -22,7 +22,7 @@ import {
   handleStateAction,
 } from "./room-actions";
 import { RoomChatRelay } from "./room-chat";
-import { hashRoomSecret, preMintEmptyResetSecret, timingSafeEqualStr } from "./room-crypto";
+import { hashRoomSecret, preMintEmptyResetSecret } from "./room-crypto";
 import {
   closeStaleUnjoinedSockets,
   getAttachment,
@@ -38,7 +38,10 @@ import {
   applyResumeState,
   broadcastJoinOutcome,
   evictSupersededPeers,
+  finalizeJoinedAttachment,
   findSupersededPeers,
+  hasStaleResumeHostConflict,
+  matchesRejoinHash,
   persistMemberRecord,
   resolveAndApplyJoinPromotion,
   sendWelcomeMessage,
@@ -63,7 +66,6 @@ import {
   ROOM_PASSWORD_KEY,
   SESSION_CLEANED_KEY,
   capByExpiry,
-  sanitiseName,
   spendBudget,
   type MessageBudget,
   type PeerAttachment,
@@ -368,11 +370,7 @@ export class RoomDO extends DurableObject<Env> {
         return;
       }
       if (this.refused.has(ws)) return;
-      const hasActiveSocketMatch =
-        offeredRejoinHash !== null &&
-        this.joinedPeers(ws).some(
-          ({ att }) => att.rejoinHash !== undefined && timingSafeEqualStr(att.rejoinHash, offeredRejoinHash),
-        );
+      const hasActiveSocketMatch = this.joinedPeers(ws).some(({ att }) => matchesRejoinHash(att, offeredRejoinHash));
       const admission = await admitConnection(this.lifecycleHost, this.passwordFailures, {
         msgRoom, pathRoomCode: attachment.roomCode, offeredPasswordHash, offeredHostHash,
         offeredRejoinHash, hasActiveSocketMatch, ip: attachment.ip,
@@ -383,24 +381,6 @@ export class RoomDO extends DurableObject<Env> {
       }
       await this.commitJoin(ws, attachment, clientMsg, admission, offeredRejoinHash, newRejoinToken, newRejoinHash);
     });
-  }
-
-  private finalizeJoinedAttachment(
-    attachment: PeerAttachment,
-    clientMsg: Extract<ClientMessage, { t: "join" }>,
-    admission: Extract<AdmissionDecision, { ok: true }>,
-    supersededSocket: JoinedSocket | undefined,
-    isResume: boolean,
-    effectiveIsHost: boolean,
-    newRejoinHash: string,
-  ): void {
-    attachment.name = sanitiseName(clientMsg.displayName);
-    attachment.joined = true;
-    if (!isResume) attachment.sharing = false;
-    attachment.host = effectiveIsHost;
-    attachment.creatorHost =
-      admission.isCreatorHost || admission.memberTicket?.creatorHost === true || supersededSocket?.att.creatorHost === true;
-    attachment.rejoinHash = newRejoinHash;
   }
 
   private async prepareResumeAndEvict(
@@ -450,6 +430,16 @@ export class RoomDO extends DurableObject<Env> {
     newRejoinHash: string,
   ): Promise<void> {
     const activeOthers = this.joinedPeers(ws);
+    const joinNow = Date.now();
+    if (
+      clientMsg.resume === true &&
+      (await hasStaleResumeHostConflict(
+        this.lifecycleHost, activeOthers, offeredRejoinHash, admission.isHost, admission.memberTicket?.id, joinNow,
+      ))
+    ) {
+      this.refuse(ws, "session-replaced", "Your session was replaced from another tab.");
+      return;
+    }
     const superseded = findSupersededPeers(activeOthers, offeredRejoinHash, admission.isHost, admission.memberTicket?.id);
     if (activeOthers.length - superseded.length >= MAX_ROOM_SIZE) {
       this.refuse(ws, "room-full", "Room is full");
@@ -463,16 +453,20 @@ export class RoomDO extends DurableObject<Env> {
       ? { sharing: supersededSocket.att.sharing, name: supersededSocket.att.name, host: supersededSocket.att.host === true }
       : undefined;
 
-    const joinNow = Date.now();
     const resumedInPlace = await this.prepareResumeAndEvict(ws, attachment, clientMsg, admission, superseded, isResume, joinNow);
-
     const others = this.joinedPeers(ws);
     if (others.length >= MAX_ROOM_SIZE) {
       this.refuse(ws, "room-full", "Room is full");
       return;
     }
-    this.finalizeJoinedAttachment(attachment, clientMsg, admission, supersededSocket, isResume, promo.effectiveIsHost, newRejoinHash);
-    await persistMemberRecord(this.lifecycleHost, attachment, offeredRejoinHash, newRejoinHash, promo.effectiveIsHost, superseded, joinNow);
+    finalizeJoinedAttachment({
+      attachment, clientMsg, admission, supersededSocket, offeredRejoinHash,
+      isResume, resumedInPlace, effectiveIsHost: promo.effectiveIsHost, newRejoinHash,
+    });
+    await persistMemberRecord(this.lifecycleHost, {
+      attachment, offeredRejoinHash, newRejoinHash, isHost: promo.effectiveIsHost,
+      isResume, resumedInPlace, ticketPeerId: admission.memberTicket?.id, superseded, now: joinNow,
+    });
     try { ws.serializeAttachment(attachment); } catch { return; }
     await syncAlarm(this.lifecycleHost, joinNow);
     sendWelcomeMessage(ws, attachment, others, admission, promo, newRejoinToken);
