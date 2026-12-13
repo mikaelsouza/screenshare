@@ -148,6 +148,75 @@ describe("web capture", () => {
     const c = createWebCaptureController(callbacks());
     expect(c.kind).toBe("web");
   });
+
+  it("stops tracks and rejects when stop() runs while getDisplayMedia is still pending", async () => {
+    let resolvePending!: (s: MediaStream) => void;
+    const gdm = vi.fn<() => Promise<MediaStream>>(
+      () => new Promise<MediaStream>((resolve) => { resolvePending = resolve; }),
+    );
+    vi.stubGlobal("navigator", { mediaDevices: { getDisplayMedia: gdm } });
+    const cb = callbacks();
+    const c = createWebCaptureController(cb);
+
+    const startPromise = c.start(preset);
+    c.stop();
+    resolvePending(stream([video, audio]));
+
+    await expect(startPromise).rejects.toThrow("Capture stopped before starting");
+    expect(video.stopped).toBe(true);
+    expect(audio.stopped).toBe(true);
+    video.end();
+    expect(cb.onEnded).not.toHaveBeenCalled();
+  });
+
+  it("isolates a newer start() from an older pending getDisplayMedia resolving later", async () => {
+    const video1 = track("video", "stale-video");
+    const audio1 = track("audio", "stale-audio");
+    const video2 = track("video", "live-video");
+    const audio2 = track("audio", "live-audio");
+
+    let resolveFirst!: (s: MediaStream) => void;
+    const gdm = vi.fn<() => Promise<MediaStream>>()
+      .mockImplementationOnce(() => new Promise<MediaStream>((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(stream([video2, audio2]));
+    vi.stubGlobal("navigator", { mediaDevices: { getDisplayMedia: gdm } });
+
+    const cb = callbacks();
+    const c = createWebCaptureController(cb);
+
+    const firstStart = c.start(preset);
+    c.stop();
+    const secondResult = await c.start(preset);
+    expect(secondResult.video).toBe(video2);
+
+    resolveFirst(stream([video1, audio1]));
+    await expect(firstStart).rejects.toThrow("Capture stopped before starting");
+
+    // Stale capture tracks stopped; live capture remains active and responsive.
+    expect(video1.stopped).toBe(true);
+    expect(audio1.stopped).toBe(true);
+    expect(video2.stopped).toBe(false);
+    expect(audio2.stopped).toBe(false);
+
+    video1.end();
+    expect(cb.onEnded).not.toHaveBeenCalled();
+
+    c.setPreset(QUALITY_PRESETS["720p30"]);
+    expect(video2.applyConstraints).toHaveBeenCalledTimes(1);
+
+    video2.end();
+    expect(cb.onEnded).toHaveBeenCalledTimes(1);
+    expect(cb.onEnded).toHaveBeenCalledWith("source-closed");
+
+    // Starting again without stop() cleanly replaces the previous capture.
+    const video3 = track("video", "third-video");
+    gdm.mockResolvedValueOnce(stream([video3]));
+    await c.start(preset);
+    expect(video2.stopped).toBe(true);
+    expect(audio2.stopped).toBe(true);
+    c.stop();
+    expect(video3.stopped).toBe(true);
+  });
 });
 
 describe("desktop capture", () => {
