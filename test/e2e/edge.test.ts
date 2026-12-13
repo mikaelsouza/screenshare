@@ -725,6 +725,84 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
     );
   });
 
+  await it("allows sharing immediately in a new room even while an abandoned screen picker from the previous room is still pending", async () => {
+    // Prepare Room 2 with `late` waiting inside.
+    if (await late.evaluate(() => document.getElementById("room-bar")?.hidden === false)) {
+      await late.click("#brand-home");
+      await waitFor(late, () => document.getElementById("lobby")?.hidden === false, { label: "late returns to lobby" });
+    }
+    await late.click("#create");
+    await waitFor(late, inRoom, { label: "late creates room 2" });
+    const room2Invite = await readHostInvite(late);
+
+    // Host creates Room 1 and wraps getDisplayMedia so call #1 stays pending until explicitly released.
+    await host.click("#create");
+    await waitFor(host, inRoom, { label: "host creates room 1" });
+    await host.evaluate(() => {
+      const orig = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
+      let calls = 0;
+      let releaseFirst: (() => void) | null = null;
+      (window as unknown as { __releaseStalePicker?: () => void }).__releaseStalePicker = () => releaseFirst?.();
+      Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", {
+        configurable: true,
+        value: async (opts?: DisplayMediaStreamOptions) => {
+          calls++;
+          if (calls === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+            });
+          }
+          return orig(opts);
+        },
+      });
+    });
+
+    try {
+      // Trigger picker #1 in Room 1 (stays pending), then return to lobby and join Room 2.
+      await host.click("#share");
+      await host.click("#brand-home");
+      await waitFor(host, () => document.getElementById("lobby")?.hidden === false, {
+        label: "host leaves room 1 while picker is pending",
+      });
+
+      await joinWith(host, room2Invite);
+      await waitFor(host, inRoom, { label: "host joins room 2" });
+
+      // Clicking Share screen in Room 2 must start sharing immediately despite Room 1's pending picker.
+      await host.click("#share");
+      await waitFor(host, () => document.getElementById("share")?.textContent === "Stop sharing", {
+        label: "host starts sharing immediately in room 2",
+      });
+      await framesGrow(late, "late receives live video from host in room 2");
+
+      // Now release Room 1's stale picker: it must stop its own leaked tracks without disrupting Room 2's share.
+      await host.evaluate(() => {
+        (window as unknown as { __releaseStalePicker?: () => void }).__releaseStalePicker?.();
+      });
+      await host.waitForTimeout(300);
+
+      const postSettle = await host.evaluate(() => {
+        const liveStreams = (window.__gdmStreams ?? []).filter((s) => s.getTracks().some((t) => t.readyState === "live"));
+        return {
+          shareText: document.getElementById("share")?.textContent ?? "",
+          selfTiles: document.querySelectorAll('.tile[data-peer="__self"]').length,
+          liveStreamCount: liveStreams.length,
+        };
+      });
+      assert.equal(postSettle.shareText, "Stop sharing", "stale picker resolution must not stop room 2 share");
+      assert.equal(postSettle.selfTiles, 1, "self preview tile must remain active in room 2");
+      assert.equal(postSettle.liveStreamCount, 1, "stale Room 1 stream tracks must be stopped with no leak");
+      await framesGrow(late, "late continues receiving video after stale picker settles");
+    } finally {
+      await host.evaluate(() => {
+        (window as unknown as { __releaseStalePicker?: () => void }).__releaseStalePicker?.();
+      }).catch(() => {});
+      if (await host.evaluate(() => document.getElementById("share")?.textContent === "Stop sharing").catch(() => false)) {
+        await host.click("#share").catch(() => {});
+      }
+    }
+  });
+
   await it("serves /privacy.html with strict CSP headers and zero CSP violations", async () => {
     const manualRes = await fetch(`${BASE_URL}/privacy.html`, { redirect: "manual" });
     assert.equal(manualRes.status, 307);
