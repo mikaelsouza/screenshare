@@ -127,8 +127,9 @@ const MAX_VIEWER_REJOIN_ATTEMPTS = 2;
 
 interface FreshWelcomeHooks {
   preserveSessionUi: boolean;
+  isStale: () => boolean;
   onLinkConnected: () => void;
-  onViewerLinkFailed: () => void;
+  onViewerLinkFailed: (peerId: PeerId) => void;
 }
 
 function resetFreshWelcomeUi(
@@ -182,7 +183,7 @@ function handleFreshWelcome(
     (to, data) => { state.getClient()?.sendLiveSignal(to, data); },
     {
       onRemoteStream: (peerId, stream) => {
-        if (session.members.get(peerId)?.sharing !== true) return;
+        if (hooks.isStale() || state.getMesh() !== newMesh || session.members.get(peerId)?.sharing !== true) return;
         const video = tileView.tileFor(peerId);
         if (video.srcObject !== stream) video.srcObject = stream;
         if (tileCtrl.markStreamWired(stream)) {
@@ -195,16 +196,27 @@ function handleFreshWelcome(
         actions.syncViewState();
       },
       onRemoteStreamGone: (peerId) => {
+        if (hooks.isStale() || state.getMesh() !== newMesh) return;
         const keepPaused = session.members.get(peerId)?.sharing === true && tileCtrl.isPaused(peerId);
         tileView.removeTile(peerId, { preservePaused: keepPaused });
         if (!keepPaused) newMesh.clearViewing(peerId);
       },
       onConnectionState: (peerId, connState) => {
+        if (hooks.isStale() || state.getMesh() !== newMesh) return;
         if (connState === "connected") hooks.onLinkConnected();
-        if ((connState === "failed" || connState === "closed") && state.peerLeftTimers.has(peerId)) actions.teardownPeer(peerId);
+        const graceTimer = state.peerLeftTimers.get(peerId);
+        if ((connState === "failed" || connState === "closed") && graceTimer !== undefined) {
+          clearTimeout(graceTimer);
+          state.peerLeftTimers.delete(peerId);
+          actions.teardownPeer(peerId);
+          hooks.onLinkConnected();
+        }
         if (connState === "failed") console.warn(`[main] connection to ${peerId} failed`);
       },
-      onViewerLinkFailed: () => hooks.onViewerLinkFailed(),
+      onViewerLinkFailed: (peerId) => {
+        if (hooks.isStale() || state.getMesh() !== newMesh) return;
+        hooks.onViewerLinkFailed(peerId);
+      },
     },
   );
   state.setMesh(newMesh);
@@ -240,58 +252,66 @@ export function buildSignalingHandlers(
   const { ui, tileView, health, chat } = ctx.views;
   const { state, actions } = ctx;
   let hasWelcomed = false;
+  let disposed = false;
+  let welcomeSeq = 0;
   let pendingKickRotationName: string | null = null;
   let inWelcome = false;
   let viewerRecoveryPending = false;
   let viewerRejoinAttempts = 0;
   let lastViewerRejoinAt: number | null = null;
   let viewerRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
-  const isStale = (): boolean => activeGen !== session.joinGeneration;
+  const isStale = (): boolean => disposed || activeGen !== session.joinGeneration;
   const clearViewerRecoveryTimer = (): void => {
-    if (viewerRecoveryTimer !== null) {
-      clearTimeout(viewerRecoveryTimer);
-      viewerRecoveryTimer = null;
-    }
+    if (viewerRecoveryTimer !== null) { clearTimeout(viewerRecoveryTimer); viewerRecoveryTimer = null; }
   };
+  const clearPeerLeftTimer = (id: PeerId): void => {
+    const timer = state.peerLeftTimers.get(id);
+    if (timer !== undefined) { clearTimeout(timer); state.peerLeftTimers.delete(id); }
+  };
+  const clearAllPeerLeftTimers = (): void => {
+    for (const timer of state.peerLeftTimers.values()) clearTimeout(timer);
+    state.peerLeftTimers.clear();
+  };
+  const teardownPeerClean = (id: PeerId): void => { clearPeerLeftTimer(id); actions.teardownPeer(id); };
   const syncViewerRecoveryBudget = (): void => {
-    if (state.getMesh()?.allSharingPeersConnected() === true) {
-      viewerRejoinAttempts = 0;
-      clearViewerRecoveryTimer();
-    }
+    if (state.getMesh()?.allSharingPeersConnected() === true) { viewerRejoinAttempts = 0; clearViewerRecoveryTimer(); }
+  };
+  const runDeferredViewerRecovery = (originSeq: number, originMesh: Mesh | null): void => {
+    if (originSeq !== welcomeSeq || originMesh === null || state.getMesh() !== originMesh) return;
+    if (originMesh.hasUnhealthyViewerLink(state.peerLeftTimers)) requestViewerRecovery();
   };
   const requestViewerRecovery = (): void => {
     if (isStale() || state.getCapture() !== null) return;
-    if (inWelcome) { queueMicrotask(() => requestViewerRecovery()); return; }
+    const seq = welcomeSeq;
+    const originMesh = state.getMesh();
+    if (inWelcome) { queueMicrotask(() => runDeferredViewerRecovery(seq, originMesh)); return; }
     const client = state.getClient();
     if (!client?.isReady || viewerRejoinAttempts >= MAX_VIEWER_REJOIN_ATTEMPTS) return;
     const now = Date.now();
-    const elapsed =
-      lastViewerRejoinAt === null || now < lastViewerRejoinAt
-        ? VIEWER_REJOIN_COOLDOWN_MS
-        : now - lastViewerRejoinAt;
+    const elapsed = lastViewerRejoinAt === null || now < lastViewerRejoinAt ? VIEWER_REJOIN_COOLDOWN_MS : now - lastViewerRejoinAt;
     if (elapsed < VIEWER_REJOIN_COOLDOWN_MS) {
       if (viewerRecoveryTimer === null) {
-        viewerRecoveryTimer = setTimeout(() => {
-          viewerRecoveryTimer = null;
-          if (isStale() || state.getCapture() !== null || state.getMesh()?.hasUnhealthyViewerLink() !== true) return;
-          requestViewerRecovery();
-        }, VIEWER_REJOIN_COOLDOWN_MS - elapsed);
+        viewerRecoveryTimer = setTimeout(() => { viewerRecoveryTimer = null; runDeferredViewerRecovery(seq, originMesh); }, VIEWER_REJOIN_COOLDOWN_MS - elapsed);
       }
       return;
     }
     clearViewerRecoveryTimer();
     viewerRecoveryPending = true;
-    if (!client.reconnectFresh()) {
-      viewerRecoveryPending = false;
-      return;
-    }
+    if (!client.reconnectFresh()) { viewerRecoveryPending = false; return; }
     viewerRejoinAttempts += 1;
     lastViewerRejoinAt = now;
+  };
+  const handleViewerLinkFailed = (peerId: PeerId): void => {
+    if (isStale()) return;
+    if (state.peerLeftTimers.has(peerId)) { teardownPeerClean(peerId); syncViewerRecoveryBudget(); return; }
+    requestViewerRecovery();
   };
 
   return {
     onDispose: () => {
+      disposed = true;
       clearViewerRecoveryTimer();
+      clearAllPeerLeftTimers();
       viewerRecoveryPending = false;
     },
 
@@ -314,6 +334,7 @@ export function buildSignalingHandlers(
       if (isStale()) return;
       const wasFirstWelcome = !hasWelcomed;
       hasWelcomed = true;
+      welcomeSeq += 1;
       pendingKickRotationName = null;
       const rejectedStoredHostToken =
         !room.host && wasFirstWelcome && getLastPresentedHostToken() !== undefined;
@@ -323,8 +344,8 @@ export function buildSignalingHandlers(
       actions.setLobbyError(null);
       actions.scrubRoomUrl();
 
-      for (const timer of state.peerLeftTimers.values()) clearTimeout(timer);
-      state.peerLeftTimers.clear();
+      clearViewerRecoveryTimer();
+      clearAllPeerLeftTimers();
       session.clearPendingKicks();
 
       session.applyWelcomeCredentials(code, room, getLastPresentedHostToken());
@@ -339,11 +360,11 @@ export function buildSignalingHandlers(
           handleInPlaceResume(ctx, code, selfIdFromServer, peers, room, currentMesh);
           syncViewerRecoveryBudget();
         } else {
-          clearViewerRecoveryTimer();
           handleFreshWelcome(ctx, code, selfIdFromServer, peers, room, {
             preserveSessionUi,
+            isStale,
             onLinkConnected: syncViewerRecoveryBudget,
-            onViewerLinkFailed: requestViewerRecovery,
+            onViewerLinkFailed: handleViewerLinkFailed,
           });
         }
       } finally {
@@ -366,36 +387,24 @@ export function buildSignalingHandlers(
 
     onPeerJoined: (peer, replaces) => {
       if (isStale()) return;
-      if (replaces && replaces !== peer.id) {
-        actions.teardownPeer(replaces);
-        popovers.removeUnread(replaces);
-      }
-      const existingTimer = state.peerLeftTimers.get(peer.id);
-      if (existingTimer) {
-        clearTimeout(existingTimer);
-        state.peerLeftTimers.delete(peer.id);
-      }
+      if (replaces && replaces !== peer.id) { teardownPeerClean(replaces); popovers.removeUnread(replaces); }
+      const wasDeparting = state.peerLeftTimers.has(peer.id);
+      clearPeerLeftTimer(peer.id);
       tileCtrl.setName(peer.id, peer.name);
       session.members.set(peer.id, { name: peer.name, sharing: peer.sharing, host: peer.host === true });
-      recentRooms.updatePeers(
-        code,
-        [...session.members.values()].map((m) => m.name),
-      );
+      recentRooms.updatePeers(code, [...session.members.values()].map((m) => m.name));
       if (!peer.sharing) tileView.removeTile(peer.id);
       const activeMesh = state.getMesh();
       if (activeMesh) {
         if (activeMesh.memberIds().includes(peer.id)) {
           activeMesh.setMemberSharing(peer.id, peer.sharing);
-          if (replaces === peer.id) activeMesh.reconnectPeerIfUnhealthy(peer.id);
+          if (replaces === peer.id || wasDeparting) activeMesh.reconnectPeerIfUnhealthy(peer.id);
         } else {
           activeMesh.addMember(peer.id, peer.sharing);
         }
         syncViewerRecoveryBudget();
       }
-      popovers.recordArrival(
-        { id: peer.id, name: peer.name },
-        { replaces, isFocusedAndVisible: state.isFocusedAndVisible() },
-      );
+      popovers.recordArrival({ id: peer.id, name: peer.name }, { replaces, isFocusedAndVisible: state.isFocusedAndVisible() });
       actions.setStatus(`${peer.name} joined room ${code}`, "info");
       actions.renderRoster();
     },
@@ -409,35 +418,28 @@ export function buildSignalingHandlers(
       }
       if (!kicked) popovers.recordDeparture(id);
       popovers.removeUnread(id);
-      if (kicked || !state.getMesh()?.hasConnectedLink(id)) {
+      if (kicked || !state.getMesh()?.hasConnectedLink(id)) { teardownPeerClean(id); syncViewerRecoveryBudget(); return; }
+      clearPeerLeftTimer(id);
+      state.peerLeftTimers.set(id, setTimeout(() => {
+        state.peerLeftTimers.delete(id);
+        if (isStale()) return;
         actions.teardownPeer(id);
         syncViewerRecoveryBudget();
-        return;
-      }
-      const prev = state.peerLeftTimers.get(id);
-      if (prev) clearTimeout(prev);
-      state.peerLeftTimers.set(
-        id,
-        setTimeout(() => { actions.teardownPeer(id); syncViewerRecoveryBudget(); }, RECONNECT_GRACE_MS),
-      );
+      }, RECONNECT_GRACE_MS));
     },
 
-    onSignal: (from, data) => {
-      if (isStale()) return;
-      void state.getMesh()?.handleSignal(from, data);
-    },
+    onSignal: (from, data) => { if (!isStale()) void state.getMesh()?.handleSignal(from, data); },
 
     onPeerState: (id, sharing) => {
       if (isStale()) return;
-      const prev = state.peerLeftTimers.get(id);
-      if (prev) {
-        clearTimeout(prev);
-        state.peerLeftTimers.delete(id);
-      }
+      const wasDeparting = state.peerLeftTimers.has(id);
+      clearPeerLeftTimer(id);
       if (!sharing) tileView.removeTile(id);
       const m = session.members.get(id);
       if (m) m.sharing = sharing;
-      state.getMesh()?.setMemberSharing(id, sharing);
+      const activeMesh = state.getMesh();
+      activeMesh?.setMemberSharing(id, sharing);
+      if (wasDeparting && sharing) activeMesh?.reconnectPeerIfUnhealthy(id);
       if (!sharing) syncViewerRecoveryBudget();
       actions.renderRoster();
     },
@@ -459,9 +461,7 @@ export function buildSignalingHandlers(
       if (password && pendingKickRotationName !== null && session.isHost) {
         const kickedName = pendingKickRotationName;
         pendingKickRotationName = null;
-        actions.showTransientRoomNotice(
-          `Removed ${kickedName} \u2014 invite link rotated. Share the new link with Copy invite link.`,
-        );
+        actions.showTransientRoomNotice(`Removed ${kickedName} \u2014 invite link rotated. Share the new link with Copy invite link.`);
       }
       actions.renderInviteMenu();
     },
@@ -475,10 +475,7 @@ export function buildSignalingHandlers(
         ui.nameInput.value = name;
         ui.roomNameInput.value = name;
       } else {
-        recentRooms.updatePeers(
-          code,
-          [...session.members.values()].map((m) => m.name),
-        );
+        recentRooms.updatePeers(code, [...session.members.values()].map((m) => m.name));
       }
       tileView.updateTileLabel(id, name);
       actions.renderRoster();

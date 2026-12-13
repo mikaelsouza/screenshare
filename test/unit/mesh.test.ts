@@ -4659,6 +4659,234 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       vi.useRealTimers();
     }
   });
+
+  it("emits closed state on dead links, handles re-entrant teardown/errors safely, supports exclude filtering, and guards PeerLink onconnectionstatechange", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Sharer handleRemoteClosed & handleLinkStalled emit onConnectionState("closed"); when callback removes
+      //    departing member, zero replacement PCs are created, onRemoteStreamGone fires once (even if it re-adds),
+      //    and syncSendingBudgets updates remaining viewers' bitrate.
+      let mesh!: Mesh;
+      let readdOnGone = false;
+      const onConnectionState = vi.fn((id: string, state: RTCPeerConnectionState) => {
+        if (state === "closed" && (id === "depart-1" || id === "depart-2")) mesh.removeMember(id);
+      });
+      const onRemoteStreamGone = vi.fn((id: string) => {
+        if (readdOnGone && id === "depart-1") mesh.addMember("depart-1", false);
+      });
+      const onViewerLinkFailed = vi.fn();
+      mesh = new Mesh("sharer-self", opts, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone,
+        onConnectionState,
+        onViewerLinkFailed,
+      });
+      mesh.addMember("stay-1", false);
+      mesh.addMember("depart-1", false);
+      mesh.addMember("depart-2", false);
+      await mesh.setCapture(makeCapture());
+      const stayPc = mesh.getConnection("stay-1") as unknown as FakeRTCPeerConnection;
+      const staySender = stayPc.transceivers.find((t) => t.sender.track?.kind === "video")!.sender;
+      const setParamsSpy = vi.spyOn(staySender, "setParameters");
+
+      // Remote DataChannel close on depart-1 -> torn down in onConnectionState("closed"), single onRemoteStreamGone even with re-add
+      const countBefore = FakeRTCPeerConnection.instances.length;
+      const depart1Pc = mesh.getConnection("depart-1") as unknown as FakeRTCPeerConnection;
+      readdOnGone = true;
+      depart1Pc.dataChannels[0]!.onclose?.();
+      readdOnGone = false;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onConnectionState).toHaveBeenCalledWith("depart-1", "closed");
+      expect(onRemoteStreamGone).toHaveBeenCalledTimes(1);
+      expect(setParamsSpy).toHaveBeenCalled();
+      mesh.removeMember("depart-1");
+
+      // handleLinkStalled on depart-2 -> torn down in onConnectionState("closed"), zero replacement PC created
+      onRemoteStreamGone.mockClear();
+      setParamsSpy.mockClear();
+      const countBeforeStall = FakeRTCPeerConnection.instances.length;
+      const depart2Pc = mesh.getConnection("depart-2") as unknown as FakeRTCPeerConnection;
+      depart2Pc.signalingState = "have-local-offer";
+      depart2Pc.remoteDescription = null;
+      depart2Pc.connectionState = "connecting";
+      depart2Pc.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onConnectionState).toHaveBeenCalledWith("depart-2", "closed");
+      expect(onRemoteStreamGone).toHaveBeenCalledWith("depart-2");
+      expect(FakeRTCPeerConnection.instances.length).toBe(countBeforeStall);
+      expect(setParamsSpy).toHaveBeenCalled();
+
+      // Non-member direct addPeer link still recalculates budgets on remote close without spurious onRemoteStreamGone
+      onRemoteStreamGone.mockClear();
+      setParamsSpy.mockClear();
+      mesh.addPeer("direct-peer");
+      const directPc = mesh.getConnection("direct-peer") as unknown as FakeRTCPeerConnection;
+      await vi.advanceTimersByTimeAsync(1);
+      setParamsSpy.mockClear();
+      directPc.dataChannels[0]!.onclose?.();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onRemoteStreamGone).not.toHaveBeenCalled();
+      expect(setParamsSpy).toHaveBeenCalled();
+      expect(FakeRTCPeerConnection.instances.length).toBeGreaterThanOrEqual(countBefore);
+
+      // Throwing inside onConnectionState("closed") BEFORE removing surviving member still schedules replacement;
+      // throwing AFTER removing member still syncs budgets without masking original error
+      mesh.addMember("throw-keep", false);
+      mesh.addMember("throw-drop", false);
+      await vi.advanceTimersByTimeAsync(1);
+      const keepPc = mesh.getConnection("throw-keep") as unknown as FakeRTCPeerConnection;
+      const dropPc = mesh.getConnection("throw-drop") as unknown as FakeRTCPeerConnection;
+      onConnectionState.mockImplementationOnce(() => { throw new Error("keep-err"); });
+      const countBeforeKeep = FakeRTCPeerConnection.instances.length;
+      expect(() => keepPc.dataChannels[0]!.onclose?.()).toThrow("keep-err");
+      expect(FakeRTCPeerConnection.instances.length).toBe(countBeforeKeep + 1);
+
+      setParamsSpy.mockClear();
+      onConnectionState.mockImplementationOnce((id) => {
+        mesh.removeMember(id);
+        throw new Error("drop-err");
+      });
+      expect(() => dropPc.dataChannels[0]!.onclose?.()).toThrow("drop-err");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(setParamsSpy).toHaveBeenCalled();
+
+      // Mutual-share handleLinkStalled where onConnectionState("closed") calls setCapture(null) emits onRemoteStreamGone & arms viewer timer
+      mesh.addMember("mutual-sharer", true);
+      await vi.advanceTimersByTimeAsync(1);
+      const mutualPc = mesh.getConnection("mutual-sharer") as unknown as FakeRTCPeerConnection;
+      mutualPc.signalingState = "have-local-offer";
+      mutualPc.remoteDescription = null;
+      mutualPc.connectionState = "connecting";
+      mutualPc.onconnectionstatechange?.();
+      onRemoteStreamGone.mockClear();
+      onViewerLinkFailed.mockClear();
+      onConnectionState.mockImplementationOnce(() => { void mesh.setCapture(null); });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onRemoteStreamGone).toHaveBeenCalledWith("mutual-sharer");
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("mutual-sharer");
+
+      // Closing mesh inside onConnectionState("closed") suppresses post-close callbacks & timers
+      await mesh.handleSignal("mutual-sharer", { k: "offer", sdp: sdpWithSid("sid-close-1", 3, true) });
+      const closePc = mesh.getConnection("mutual-sharer") as unknown as FakeRTCPeerConnection;
+      const closeDc = new FakeDataChannel("control");
+      closePc.ondatachannel?.({ channel: closeDc });
+      onRemoteStreamGone.mockClear();
+      onViewerLinkFailed.mockClear();
+      onConnectionState.mockImplementationOnce(() => { mesh.close(); });
+      closeDc.onclose?.();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onRemoteStreamGone).not.toHaveBeenCalled();
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+
+      // 2. Viewer exclude filtering, replacement link inside onConnectionState("closed"), and PeerLink re-entrancy guards
+      const vOnConn = vi.fn<(id: string, state: RTCPeerConnectionState) => void>();
+      const vOnGone = vi.fn();
+      const vOnFail = vi.fn();
+      const viewer = new Mesh("viewer-self", opts, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone: vOnGone,
+        onConnectionState: vOnConn,
+        onViewerLinkFailed: vOnFail,
+      });
+      viewer.addMember("s-a", true);
+      viewer.addMember("s-b", true);
+      await viewer.handleSignal("s-a", { k: "offer", sdp: sdpWithSid("sid-va1", 3, true) });
+      const pcVa = viewer.getConnection("s-a") as unknown as FakeRTCPeerConnection;
+      pcVa.connectionState = "connected";
+      pcVa.onconnectionstatechange?.();
+
+      // Exclude s-b (unhealthy) -> allSharingPeersConnected(exclude) true, hasUnhealthyViewerLink(exclude) false
+      const excludeB = new Set(["s-b"]);
+      expect(viewer.allSharingPeersConnected()).toBe(false);
+      expect(viewer.hasUnhealthyViewerLink()).toBe(true);
+      expect(viewer.allSharingPeersConnected(excludeB)).toBe(true);
+      expect(viewer.hasUnhealthyViewerLink(excludeB)).toBe(false);
+      viewer.removeMember("s-b");
+
+      // Replacement link opened inside onConnectionState("closed") skips onRemoteStreamGone & orphaned missingViewerTimer
+      const dcVa = new FakeDataChannel("control");
+      pcVa.ondatachannel?.({ channel: dcVa });
+      vOnGone.mockClear();
+      vOnFail.mockClear();
+      vOnConn.mockImplementationOnce((id, st) => {
+        if (st === "closed") viewer.addPeer(id, true);
+      });
+      dcVa.onclose?.();
+      const pcVa2 = viewer.getConnection("s-a") as unknown as FakeRTCPeerConnection;
+      pcVa2.connectionState = "connected";
+      pcVa2.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(vOnGone).not.toHaveBeenCalled();
+      expect(vOnFail).not.toHaveBeenCalled();
+
+      // Throwing inside onConnectionState("closed") on surviving viewer still arms missingViewerTimer
+      const dcVa2 = new FakeDataChannel("control");
+      pcVa2.ondatachannel?.({ channel: dcVa2 });
+      vOnConn.mockImplementationOnce(() => { throw new Error("viewer-close-err"); });
+      expect(() => dcVa2.onclose?.()).toThrow("viewer-close-err");
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(vOnFail).toHaveBeenCalledWith("s-a");
+
+      // Throwing inside onConnectionState("connected") still clears armed viewer-failed watchdog in finally
+      vOnFail.mockClear();
+      await viewer.handleSignal("s-a", { k: "offer", sdp: sdpWithSid("sid-va3", 3, true) });
+      const pcVa3 = viewer.getConnection("s-a") as unknown as FakeRTCPeerConnection;
+      pcVa3.connectionState = "failed";
+      pcVa3.onconnectionstatechange?.();
+      vOnConn.mockImplementationOnce(() => { throw new Error("conn-throw"); });
+      pcVa3.connectionState = "connected";
+      expect(() => pcVa3.onconnectionstatechange?.()).toThrow("conn-throw");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(vOnFail).not.toHaveBeenCalled();
+
+      // PeerLink sharer onconnectionstatechange: closing on "failed" skips restartIce; transitioning to "connected" skips restartIce;
+      // synchronous "disconnected" -> "failed" calls restartIce exactly once
+      const sOnConn = vi.fn<(id: string, state: RTCPeerConnectionState) => void>();
+      const sharer = new Mesh("sharer-2", opts, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone: vi.fn(),
+        onConnectionState: sOnConn,
+      });
+      sharer.addMember("v1", false);
+      sharer.addMember("v2", false);
+      await sharer.setCapture(makeCapture());
+      const p1 = sharer.getConnection("v1") as unknown as FakeRTCPeerConnection;
+      const p2 = sharer.getConnection("v2") as unknown as FakeRTCPeerConnection;
+      const r1 = vi.spyOn(p1, "restartIce");
+      const r2 = vi.spyOn(p2, "restartIce");
+
+      // Closing in onConnectionState("failed") skips restartIce
+      sOnConn.mockImplementationOnce((id) => { sharer.removeMember(id); });
+      p1.connectionState = "failed";
+      p1.onconnectionstatechange?.();
+      expect(r1).not.toHaveBeenCalled();
+
+      // Transitioning failed -> connected during callback skips restartIce
+      sOnConn.mockImplementationOnce(() => { p2.connectionState = "connected"; });
+      p2.connectionState = "failed";
+      p2.onconnectionstatechange?.();
+      expect(r2).not.toHaveBeenCalled();
+
+      // Synchronous disconnected -> failed inside callback calls restartIce exactly once
+      sOnConn.mockImplementationOnce((_id, st) => {
+        if (st === "disconnected") {
+          p2.connectionState = "failed";
+          p2.onconnectionstatechange?.();
+        }
+      });
+      p2.connectionState = "disconnected";
+      p2.onconnectionstatechange?.();
+      expect(r2).toHaveBeenCalledTimes(1);
+
+      viewer.close();
+      sharer.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 
