@@ -62,7 +62,6 @@ const POLICY_VIOLATION = 1008;
 const MESSAGE_TOO_BIG = 1009;
 const MAX_CAPACITY_RETRIES = 5;
 const MAX_INITIAL_RETRIES = 8;
-const MAX_PENDING_MESSAGES = 64;
 
 const FATAL_ERROR_CODES: ReadonlySet<string> = new Set([
   "bad-password",
@@ -93,7 +92,16 @@ export class SignalingClient {
   private currentSelfId: PeerId | null = null;
   private sharing = false;
   private lastReceivedAt = 0;
-  private pendingMessages: ClientMessage[] = [];
+  /** Values sent in the current socket's join frame, to avoid redundant post-welcome flushes. */
+  private joinSentSharing: boolean | undefined = undefined;
+  private joinSentDisplayName: string | null = null;
+  /** Latest sharing state / display name updated while disconnected or awaiting welcome. */
+  private pendingState: boolean | null = null;
+  private pendingRename: string | null = null;
+  /** Credentials from a server-committed welcome whose post-welcome flush aborted before onWelcome. */
+  private pendingRejoinToken: string | undefined = undefined;
+  private pendingPassword: string | undefined = undefined;
+  private pendingHostToken: string | undefined = undefined;
   private readonly room: string;
   private displayName: string;
   private readonly handlers: SignalingHandlers;
@@ -128,21 +136,50 @@ export class SignalingClient {
     return this.socketWelcomed && this.ws?.readyState === WebSocket.OPEN;
   }
 
-  private markFatal(): void {
-    this.fatal = true;
-    this.socketWelcomed = false;
-    this.pendingMessages = [];
-    this.stopPing();
+  private clearPendingBuffers(): void {
+    this.joinSentSharing = undefined;
+    this.joinSentDisplayName = null;
+    this.pendingState = null;
+    this.pendingRename = null;
+    this.pendingRejoinToken = undefined;
+    this.pendingPassword = undefined;
+    this.pendingHostToken = undefined;
+  }
+
+  private clearReconnectTimer(): void {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", this.onVisibilityChange);
-    }
-    if (typeof window !== "undefined") {
-      window.removeEventListener("online", this.onOnline);
-    }
+  }
+
+  private removeListeners(): void {
+    if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onVisibilityChange);
+    if (typeof window !== "undefined") window.removeEventListener("online", this.onOnline);
+  }
+
+  private detachCurrentSocket(): void {
+    this.stopPing();
+    if (!this.ws) return;
+    const oldWs = this.ws;
+    this.ws = null;
+    this.detachSocket(oldWs);
+  }
+
+  private hitInitialRetryLimit(): boolean {
+    if (this.welcomed || this.attempts + 1 < MAX_INITIAL_RETRIES) return false;
+    this.markFatal();
+    this.handlers.onError("connection-failed", "Could not connect to that room. Check your connection and try again.");
+    return true;
+  }
+
+  private markFatal(): void {
+    this.fatal = true;
+    this.socketWelcomed = false;
+    this.clearPendingBuffers();
+    this.stopPing();
+    this.clearReconnectTimer();
+    this.removeListeners();
   }
 
   connect(): void {
@@ -152,16 +189,10 @@ export class SignalingClient {
     this.receivedError = false;
     this.lastError = null;
     this.socketWelcomed = false;
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.ws) {
-      this.stopPing();
-      const oldWs = this.ws;
-      this.ws = null;
-      this.detachSocket(oldWs);
-    }
+    this.joinSentSharing = undefined;
+    this.joinSentDisplayName = null;
+    this.clearReconnectTimer();
+    this.detachCurrentSocket();
     this.handlers.onStatus("connecting");
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -182,21 +213,14 @@ export class SignalingClient {
       this.lastError = null;
       this.lastReceivedAt = Date.now();
       this.handlers.onStatus("open");
-      const joinMsg: ClientMessage = {
-        t: "join",
-        room: this.room,
-        displayName: this.displayName,
-      };
-      const { password, hostToken, rejoinToken } = this.tokens?.() ?? {};
-      if (password) joinMsg.password = password;
-      if (hostToken) joinMsg.hostToken = hostToken;
-      if (rejoinToken) joinMsg.rejoinToken = rejoinToken;
-      if (this.welcomed) {
-        joinMsg.resume = true;
-        joinMsg.sharing = this.sharing;
-      }
+      if (!this.isActiveOpenSocket(ws)) return;
+      const joinMsg = this.buildJoinMessage();
+      this.joinSentDisplayName = this.displayName;
+      this.joinSentSharing = this.welcomed ? this.sharing : undefined;
+      this.pendingRename = null;
+      if (this.welcomed) this.pendingState = null;
       this.sendRaw(joinMsg);
-      this.startPing();
+      if (this.isActiveOpenSocket(ws)) this.startPing();
     };
 
     ws.onmessage = (ev): void => {
@@ -209,7 +233,7 @@ export class SignalingClient {
         console.warn("[signaling] unparseable message", { length: raw.length });
         return;
       }
-      this.dispatch(msg);
+      this.dispatch(msg, ws);
     };
 
     ws.onclose = (ev): void => {
@@ -239,12 +263,7 @@ export class SignalingClient {
           this.handlers.onError("rate-limited", "The room is still at capacity. Try again in a minute.");
           return;
         }
-      } else if (!this.welcomed && this.attempts + 1 >= MAX_INITIAL_RETRIES) {
-        this.markFatal();
-        this.handlers.onError(
-          "connection-failed",
-          "Could not connect to that room. Check your connection and try again.",
-        );
+      } else if (this.hitInitialRetryLimit()) {
         return;
       }
       if (!this.closedByUs) this.scheduleReconnect();
@@ -256,24 +275,98 @@ export class SignalingClient {
     };
   }
 
-  private handleWelcome(msg: Extract<ServerMessage, { t: "welcome" }>): void {
-    // Proof the connection actually worked, which is what clears the counters.
-    const sameSelf = this.currentSelfId === null || this.currentSelfId === msg.selfId;
+  private isActiveOpenSocket(ws: WebSocket): boolean {
+    return this.ws === ws && ws.readyState === WebSocket.OPEN && !this.closedByUs && !this.fatal;
+  }
+
+  private buildJoinMessage(): ClientMessage {
+    const joinMsg: ClientMessage = { t: "join", room: this.room, displayName: this.displayName };
+    const { password, hostToken, rejoinToken } = this.tokens?.() ?? {};
+    const effectivePassword = this.pendingPassword ?? password;
+    const effectiveHostToken = this.pendingHostToken ?? hostToken;
+    const effectiveRejoinToken = this.pendingRejoinToken ?? rejoinToken;
+    if (effectivePassword) joinMsg.password = effectivePassword;
+    if (effectiveHostToken) joinMsg.hostToken = effectiveHostToken;
+    if (effectiveRejoinToken) joinMsg.rejoinToken = effectiveRejoinToken;
+    if (this.welcomed) {
+      joinMsg.resume = true;
+      joinMsg.sharing = this.sharing;
+    }
+    return joinMsg;
+  }
+
+  private canQueuePending(): boolean {
+    return (this.started || this.welcomed) && !this.closedByUs && !this.fatal;
+  }
+
+  private storePending(msg: ClientMessage): void {
+    if (msg.t === "state") this.pendingState = msg.sharing;
+    else if (msg.t === "rename") this.pendingRename = msg.displayName;
+  }
+
+  private restorePendingIfCurrent(msg: Extract<ClientMessage, { t: "state" | "rename" }>): void {
+    if (!this.canQueuePending() || this.socketWelcomed) return;
+    if (msg.t === "state") {
+      if (this.pendingState === null && this.sharing === msg.sharing && this.joinSentSharing !== msg.sharing) {
+        this.pendingState = msg.sharing;
+      }
+      return;
+    }
+    if (this.pendingRename === null && this.displayName === msg.displayName && this.joinSentDisplayName !== msg.displayName) {
+      this.pendingRename = msg.displayName;
+    }
+  }
+
+  private flushPostWelcome(ws: WebSocket, sameSelf: boolean): boolean {
+    const serverSharing = sameSelf && this.joinSentSharing === true;
+    const serverName = this.joinSentDisplayName ?? this.displayName;
+    const desiredSharing = this.pendingState ?? this.sharing;
+    const queuedRename = this.pendingRename;
+    this.pendingState = null;
+    this.pendingRename = null;
+
+    const toSend: Array<Extract<ClientMessage, { t: "state" | "rename" }>> = [];
+    if (desiredSharing !== serverSharing) toSend.push({ t: "state", sharing: desiredSharing });
+    if (queuedRename !== null && queuedRename !== serverName) toSend.push({ t: "rename", displayName: queuedRename });
+
+    for (let i = 0; i < toSend.length; i++) {
+      const sent = this.sendRaw(toSend[i]!);
+      if (!sent || !this.socketWelcomed || !this.isActiveOpenSocket(ws)) {
+        if (this.ws === ws) this.socketWelcomed = false;
+        for (let j = sent ? i + 1 : i; j < toSend.length; j++) this.restorePendingIfCurrent(toSend[j]!);
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private handleWelcome(msg: Extract<ServerMessage, { t: "welcome" }>, ws: WebSocket): void {
+    if (!this.isActiveOpenSocket(ws)) return;
+    const sameSelf = this.currentSelfId !== null && this.currentSelfId === msg.selfId;
+    if (typeof msg.rejoinToken === "string") this.pendingRejoinToken = msg.rejoinToken;
+    if (typeof msg.password === "string") this.pendingPassword = msg.password;
+    if (typeof msg.hostToken === "string") this.pendingHostToken = msg.hostToken;
+    this.socketWelcomed = true;
+    if (!this.flushPostWelcome(ws, sameSelf)) return;
+
+    const effectiveHostToken = typeof msg.hostToken === "string"
+      ? msg.hostToken
+      : msg.host === true
+        ? this.pendingHostToken
+        : undefined;
+    // Proof the connection actually worked and flushed cleanly, which is what clears the counters.
+    this.pendingRejoinToken = undefined;
+    this.pendingPassword = undefined;
+    this.pendingHostToken = undefined;
     this.currentSelfId = msg.selfId;
     this.attempts = 0;
     this.capacityRefusals = 0;
     this.welcomed = true;
-    this.socketWelcomed = true;
-    const queued = this.pendingMessages;
-    this.pendingMessages = [];
-    for (const m of queued) {
-      if (!sameSelf && m.t === "signal") continue;
-      this.send(m);
-    }
+
     this.handlers.onWelcome(msg.selfId, msg.peers, {
       host: msg.host === true,
       ...(typeof msg.password === "string" ? { password: msg.password } : {}),
-      ...(typeof msg.hostToken === "string" ? { hostToken: msg.hostToken } : {}),
+      ...(typeof effectiveHostToken === "string" ? { hostToken: effectiveHostToken } : {}),
       ...(typeof msg.rejoinToken === "string" ? { rejoinToken: msg.rejoinToken } : {}),
       locked: msg.locked === true,
     });
@@ -282,39 +375,23 @@ export class SignalingClient {
   private handleError(msg: Extract<ServerMessage, { t: "error" }>): void {
     this.receivedError = true;
     this.lastError = { code: msg.code, message: msg.message };
-    if (FATAL_ERROR_CODES.has(msg.code)) {
-      this.markFatal();
-    }
+    if (FATAL_ERROR_CODES.has(msg.code)) this.markFatal();
     this.handlers.onError(msg.code, msg.message);
   }
 
-  private dispatch(msg: ServerMessage): void {
+  private dispatch(msg: ServerMessage, ws: WebSocket): void {
     switch (msg.t) {
-      case "welcome":
-        this.handleWelcome(msg);
-        break;
-      case "peer-joined":
-        this.handlers.onPeerJoined(msg.peer, msg.replaces);
-        break;
-      case "peer-left":
-        this.handlers.onPeerLeft(msg.id, msg.kicked);
-        break;
-      case "signal":
-        this.handlers.onSignal(msg.from, msg.data);
-        break;
-      case "peer-state":
-        this.handlers.onPeerState(msg.id, msg.sharing);
-        break;
+      case "welcome": this.handleWelcome(msg, ws); break;
+      case "peer-joined": this.handlers.onPeerJoined(msg.peer, msg.replaces); break;
+      case "peer-left": this.handlers.onPeerLeft(msg.id, msg.kicked); break;
+      case "signal": this.handlers.onSignal(msg.from, msg.data); break;
+      case "peer-state": this.handlers.onPeerState(msg.id, msg.sharing); break;
+      case "error": this.handleError(msg); break;
       case "room-state":
       case "room-password":
       case "peer-renamed":
       case "host-promoted":
-      case "chat":
-        this.dispatchRoomEvent(msg);
-        break;
-      case "error":
-        this.handleError(msg);
-        break;
+      case "chat": this.dispatchRoomEvent(msg); break;
     }
   }
 
@@ -322,41 +399,53 @@ export class SignalingClient {
     msg: Extract<ServerMessage, { t: "room-state" | "room-password" | "peer-renamed" | "host-promoted" | "chat" }>,
   ): void {
     switch (msg.t) {
-      case "room-state":
-        this.handlers.onRoomState?.(msg.locked, msg.password);
-        break;
+      case "room-state": this.handlers.onRoomState?.(msg.locked, msg.password); break;
       case "room-password":
+        this.pendingRejoinToken = undefined;
+        this.pendingPassword = undefined;
         this.handlers.onRoomPassword?.(msg.password, msg.rejoinToken);
         break;
-      case "peer-renamed":
-        this.handlers.onPeerRenamed?.(msg.id, msg.name);
-        break;
+      case "peer-renamed": this.handlers.onPeerRenamed?.(msg.id, msg.name); break;
       case "host-promoted":
+        this.pendingHostToken = undefined;
         this.handlers.onHostPromoted?.(msg.hostId, msg.hostToken, msg.password);
         break;
-      case "chat":
-        this.handlers.onChat?.({ id: msg.id, from: msg.from, name: msg.name, text: msg.text, ts: msg.ts });
-        break;
+      case "chat": this.handlers.onChat?.({ id: msg.id, from: msg.from, name: msg.name, text: msg.text, ts: msg.ts }); break;
     }
+  }
+
+  private handleSendFailure(): void {
+    this.socketWelcomed = false;
+    this.joinSentSharing = undefined;
+    this.joinSentDisplayName = null;
+    this.detachCurrentSocket();
+    if (this.closedByUs || this.fatal) return;
+    this.handlers.onStatus("closed");
+    if (this.closedByUs || this.fatal || this.ws !== null || this.hitInitialRetryLimit()) return;
+    this.scheduleReconnect();
   }
 
   private sendRaw(msg: ClientMessage): boolean {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    this.ws.send(JSON.stringify(msg));
-    return true;
+    try {
+      this.ws.send(JSON.stringify(msg));
+      return true;
+    } catch {
+      this.handleSendFailure();
+      return false;
+    }
   }
 
   send(msg: ClientMessage): void {
-    if (this.socketWelcomed && this.sendRaw(msg)) {
-      return;
-    }
-    if ((this.started || this.welcomed) && !this.closedByUs && !this.fatal) {
-      if (msg.t === "signal" || msg.t === "state" || msg.t === "rename") {
-        if (this.pendingMessages.length >= MAX_PENDING_MESSAGES) {
-          this.pendingMessages.shift();
-        }
-        this.pendingMessages.push(msg);
-      }
+    if (msg.t === "state") this.sharing = msg.sharing;
+    else if (msg.t === "rename") this.displayName = msg.displayName;
+    if (this.socketWelcomed && this.sendRaw(msg)) return;
+    if (this.canQueuePending()) {
+      // Coalesce latest room state/rename across reconnects; never queue ephemeral
+      // WebRTC signals (offer/answer/ice) because PeerConnections closed or replaced
+      // while offline would replay zombie offers on reconnect and trigger a replacement
+      // storm. On welcome, reconcileAfterResume() cleanly rebuilds unhealthy links.
+      this.storePending(msg);
     }
   }
 
@@ -371,20 +460,17 @@ export class SignalingClient {
 
   /** Host only: remove someone from the room. */
   kick(id: PeerId): void {
-    if (!this.isReady) return;
-    this.sendRaw({ t: "kick", id });
+    if (this.isReady) this.sendRaw({ t: "kick", id });
   }
 
   /** Host only: refuse or allow new joins. */
   setLocked(locked: boolean): void {
-    if (!this.isReady) return;
-    this.sendRaw({ t: "lock", locked });
+    if (this.isReady) this.sendRaw({ t: "lock", locked });
   }
 
   /** Host only: rotate the room's invite secret (disconnects are barred unless unlocked or holding a fresh ticket). */
   rotatePassword(): boolean {
-    if (!this.isReady) return false;
-    return this.sendRaw({ t: "rotate-password" });
+    return this.isReady && this.sendRaw({ t: "rotate-password" });
   }
 
   /** Update our display name live inside the room. */
@@ -395,14 +481,11 @@ export class SignalingClient {
 
   /** Send an ephemeral chat message when the signaling socket is ready (never queued across disconnects). */
   sendChat(text: string): boolean {
-    if (!this.isReady) return false;
-    return this.sendRaw({ t: "chat", text });
+    return this.isReady && this.sendRaw({ t: "chat", text });
   }
 
   private onVisibilityChange = (): void => {
-    if (typeof document !== "undefined" && document.visibilityState === "visible") {
-      this.handleWakeup();
-    }
+    if (typeof document !== "undefined" && document.visibilityState === "visible") this.handleWakeup();
   };
 
   private onOnline = (): void => {
@@ -429,39 +512,25 @@ export class SignalingClient {
 
   private reconnectNow(): void {
     if (this.fatal || this.closedByUs) return;
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.stopPing();
+    this.clearReconnectTimer();
     this.attempts = 0;
-    if (this.ws) {
-      const oldWs = this.ws;
-      this.ws = null;
-      this.detachSocket(oldWs);
-    }
+    this.detachCurrentSocket();
     this.connect();
   }
 
   private startPing(): void {
     this.stopPing();
     this.pingTimer = setInterval(() => {
-      if (this.ws?.readyState === WebSocket.OPEN) {
-        const isVisible = typeof document === "undefined" || document.visibilityState === "visible";
-        const shouldCheckStale = isVisible || this.sharing;
-        if (
-          shouldCheckStale &&
-          this.lastReceivedAt > 0 &&
-          Date.now() - this.lastReceivedAt > 65_000
-        ) {
-          this.reconnectNow();
-          return;
-        }
-        try {
-          this.ws.send(PING);
-        } catch {
-          this.reconnectNow();
-        }
+      if (this.ws?.readyState !== WebSocket.OPEN) return;
+      const shouldCheckStale = typeof document === "undefined" || document.visibilityState === "visible" || this.sharing;
+      if (shouldCheckStale && this.lastReceivedAt > 0 && Date.now() - this.lastReceivedAt > 65_000) {
+        this.reconnectNow();
+        return;
+      }
+      try {
+        this.ws.send(PING);
+      } catch {
+        this.reconnectNow();
       }
     }, PING_INTERVAL_MS);
   }
@@ -494,21 +563,14 @@ export class SignalingClient {
 
   close(): void {
     this.started = false;
+    this.welcomed = false;
+    this.socketWelcomed = false;
+    this.currentSelfId = null;
+    this.sharing = false;
     this.closedByUs = true;
-    if (typeof document !== "undefined") {
-      document.removeEventListener("visibilitychange", this.onVisibilityChange);
-    }
-    if (typeof window !== "undefined") {
-      window.removeEventListener("online", this.onOnline);
-    }
-    this.pendingMessages = [];
-    this.stopPing();
-    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = null;
-    if (this.ws) {
-      const oldWs = this.ws;
-      this.ws = null;
-      this.detachSocket(oldWs);
-    }
+    this.removeListeners();
+    this.clearPendingBuffers();
+    this.clearReconnectTimer();
+    this.detachCurrentSocket();
   }
 }

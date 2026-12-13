@@ -501,7 +501,7 @@ describe("SignalingClient keepalive and session resumption", () => {
     c.close();
   });
 
-  it("queues signal and state messages during reconnect and flushes them on welcome", () => {
+  it("drops ephemeral signal messages during reconnect, carries offline state/rename in join, and flushes only in-flight deltas on welcome", () => {
     const c = new SignalingClient("ABCDEFGH", "alice", handlers());
     c.connect();
     const ws1 = FakeWebSocket.instances[0]!;
@@ -513,34 +513,33 @@ describe("SignalingClient keepalive and session resumption", () => {
     // Socket drops
     ws1.serverClose(1006);
 
-    // Send signals and state while disconnected
-    c.signal("p2", { k: "offer", sdp: "offer-sdp" });
+    // Send signals, repeated state toggles, and renames while disconnected
+    c.signal("p2", { k: "offer", sdp: "dead-pc-offer-1" });
     c.setSharing(true);
+    c.signal("p2", { k: "offer", sdp: "dead-pc-offer-2" });
+    c.setSharing(false);
+    c.setSharing(true);
+    c.rename("alice-old");
+    c.rename("alice-final");
 
-    // Reconnect socket opens
+    // Reconnect socket opens: join already carries final sharing=true & displayName="alice-final"
     vi.advanceTimersByTime(20_000);
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.open();
+    expect(ws2.sent.length).toBe(1);
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice-final",
+      resume: true,
+      sharing: true,
+    });
 
-    // Messages should not be sent until welcome
-    expect(ws2.sent.length).toBe(1); // only join message
-
-    // Welcome arrives
+    // Same-self welcome arrives -> zero dead offers and zero redundant state/rename frames
     ws2.onmessage?.({
       data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }),
     });
-
-    // Flushed!
-    expect(ws2.sent.length).toBe(3);
-    expect(JSON.parse(ws2.sent[1]!)).toEqual({
-      t: "signal",
-      to: "p2",
-      data: { k: "offer", sdp: "offer-sdp" },
-    });
-    expect(JSON.parse(ws2.sent[2]!)).toEqual({
-      t: "state",
-      sharing: true,
-    });
+    expect(ws2.sent.length).toBe(1);
     c.close();
   });
 
@@ -583,7 +582,7 @@ describe("SignalingClient keepalive and session resumption", () => {
     expect(winListeners["online"]).toBeUndefined();
   });
 
-  it("drops oldest messages when pending queue exceeds 64 messages (FIFO limit)", () => {
+  it("never replays bursts of offline ICE/offer signals on reconnect so rate limits and PeerConnections stay healthy", () => {
     const c = new SignalingClient("ABCDEFGH", "alice", handlers());
     c.connect();
     const ws1 = FakeWebSocket.instances[0]!;
@@ -595,9 +594,10 @@ describe("SignalingClient keepalive and session resumption", () => {
     // Socket drops
     ws1.serverClose(1006);
 
-    // Send 70 signals while disconnected
+    // Burst of 70 signals + 10 state flips while disconnected (ends on sharing=false)
     for (let i = 0; i < 70; i++) {
       c.signal("p2", { k: "ice", candidate: { candidate: `cand-${i}`, sdpMid: "0", sdpMLineIndex: 0 } });
+      if (i < 10) c.setSharing(i % 2 === 0);
     }
 
     // Reconnect socket opens
@@ -610,12 +610,15 @@ describe("SignalingClient keepalive and session resumption", () => {
       data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }),
     });
 
-    // Total sent on ws2 = 1 (join) + 64 (flushed FIFO items, dropped first 6)
-    expect(ws2.sent.length).toBe(65);
-    const firstSent = JSON.parse(ws2.sent[1]!) as { data: { candidate: { candidate: string } } };
-    expect(firstSent.data.candidate.candidate).toBe("cand-6");
-    const lastSent = JSON.parse(ws2.sent[64]!) as { data: { candidate: { candidate: string } } };
-    expect(lastSent.data.candidate.candidate).toBe("cand-69");
+    // Only join { resume: true, sharing: false } sent; all 70 offline signals and redundant state(false) dropped
+    expect(ws2.sent.length).toBe(1);
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice",
+      resume: true,
+      sharing: false,
+    });
     c.close();
   });
 
@@ -647,7 +650,7 @@ describe("SignalingClient keepalive and session resumption", () => {
     c.close();
   });
 
-  it("flushes pre-welcome queued messages before onWelcome handler executes", () => {
+  it("flushes in-flight state and rename deltas before onWelcome handler executes without replaying offline signals", () => {
     const sentDuringWelcome: string[] = [];
     const h = handlers();
 
@@ -668,26 +671,25 @@ describe("SignalingClient keepalive and session resumption", () => {
       sentDuringWelcome.push(...ws2.sent);
     });
 
-    // Queue a signal while disconnected
-    c.signal("p2", { k: "offer", sdp: "queued-offer" });
-
-    // Reconnection socket opens
+    // Reconnection socket opens and sends join { sharing: false, displayName: "alice" }
     vi.advanceTimersByTime(20_000);
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.open();
+
+    // Signal (must be dropped) + state & rename changed AFTER join was sent, BEFORE welcome arrives
+    c.signal("p2", { k: "offer", sdp: "queued-offer" });
+    c.setSharing(true);
+    c.rename("alice-updated");
 
     // Welcome arrives
     ws2.onmessage?.({
       data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }),
     });
 
-    // Verify queued message was flushed BEFORE onWelcome executed
-    expect(sentDuringWelcome.length).toBe(2); // join + queued offer
-    expect(JSON.parse(sentDuringWelcome[1]!)).toEqual({
-      t: "signal",
-      to: "p2",
-      data: { k: "offer", sdp: "queued-offer" },
-    });
+    // Verify in-flight state & rename deltas flushed BEFORE onWelcome executed, and signal was never sent
+    expect(sentDuringWelcome.length).toBe(3); // join + state + rename
+    expect(JSON.parse(sentDuringWelcome[1]!)).toEqual({ t: "state", sharing: true });
+    expect(JSON.parse(sentDuringWelcome[2]!)).toEqual({ t: "rename", displayName: "alice-updated" });
     c.close();
   });
 
@@ -867,37 +869,262 @@ describe("SignalingClient keepalive and session resumption", () => {
     sharer.close();
   });
 
-  it("buffers pre-welcome messages until initial welcome and drops stale signals when selfId changes", () => {
+  it("buffers pre-welcome state/rename until initial welcome, handles fresh-welcome sharing restoration, and never queues signals", () => {
     const c = new SignalingClient("ABCDEFGH", "alice", handlers());
     c.connect();
     const ws1 = FakeWebSocket.instances[0]!;
     ws1.open();
 
-    // Before initial welcome, signaling is not ready and messages stay buffered behind join.
+    // Before initial welcome, signaling is not ready: signals are dropped, state/rename coalesce behind join.
     expect(c.isReady).toBe(false);
     c.signal("p2", { k: "offer", sdp: "o1" });
     c.setSharing(true);
+    c.rename("alice-renamed");
     expect(ws1.sent).toHaveLength(1);
 
     ws1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
     expect(c.isReady).toBe(true);
     expect(ws1.sent).toHaveLength(3);
-    expect(JSON.parse(ws1.sent[1]!)).toEqual({ t: "signal", to: "p2", data: { k: "offer", sdp: "o1" } });
-    expect(JSON.parse(ws1.sent[2]!)).toEqual({ t: "state", sharing: true });
+    expect(JSON.parse(ws1.sent[1]!)).toEqual({ t: "state", sharing: true });
+    expect(JSON.parse(ws1.sent[2]!)).toEqual({ t: "rename", displayName: "alice-renamed" });
 
-    // Disconnect, queue a signal + state update, then resume under a different selfId.
+    // Disconnect while sharing=true, queue a stale signal, and receive a fresh welcome (!sameSelf):
+    // server forced sharing=false on fresh join, so state(true) MUST flush while signal is dropped.
     ws1.serverClose(1006);
     c.signal("p2", { k: "offer", sdp: "stale-offer" });
-    c.setSharing(false);
     vi.advanceTimersByTime(20_000);
     const ws2 = FakeWebSocket.instances[1]!;
     ws2.open();
     ws2.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1-new", peers: [] }) });
-
-    // Stale signal must be dropped while state update still flushes.
     expect(ws2.sent).toHaveLength(2);
-    expect(JSON.parse(ws2.sent[1]!)).toEqual({ t: "state", sharing: false });
+    expect(JSON.parse(ws2.sent[1]!)).toEqual({ t: "state", sharing: true });
+
+    // Disconnect, setSharing(false) while offline, receive fresh welcome (!sameSelf):
+    // server already defaults fresh join to sharing=false -> zero spurious state(false).
+    ws2.serverClose(1006);
+    c.setSharing(false);
+    vi.advanceTimersByTime(20_000);
+    const ws3 = FakeWebSocket.instances[2]!;
+    ws3.open();
+    ws3.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1-fresh2", peers: [] }) });
+    expect(ws3.sent).toHaveLength(1);
     c.close();
+  });
+
+  it("handles pre-connect setSharing, direct send() state/rename sync, mid-flush throw/close resilience, and clean close() session reset", () => {
+    const h = handlers();
+    const c = new SignalingClient("ABCDEFGH", "alice", h);
+    // Pre-connect setSharing(true) flushes on initial welcome
+    c.setSharing(true);
+    c.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
+    ws1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    expect(ws1.sent).toHaveLength(2);
+    expect(JSON.parse(ws1.sent[1]!)).toEqual({ t: "state", sharing: true });
+
+    // Direct send({ t: "state" | "rename" }) syncs internal sharing/displayName for later reconnects
+    c.send({ t: "state", sharing: false });
+    c.send({ t: "rename", displayName: "alice-direct" });
+    ws1.serverClose(1006);
+    vi.advanceTimersByTime(20_000);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice-direct",
+      resume: true,
+      sharing: false,
+    });
+
+    // Mid-flush ws.send() throw does not crash, re-queues pending updates, schedules backoff reconnect, and skips onWelcome on dead ws2
+    c.setSharing(true);
+    c.rename("alice-retry");
+    const origSend = ws2.send.bind(ws2);
+    ws2.send = (data: string) => {
+      if (data.includes('"t":"state"')) throw new Error("socket died mid-flush");
+      origSend(data);
+    };
+    const welcomeBefore = h.onWelcome.mock.calls.length;
+    expect(() => ws2.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) })).not.toThrow();
+    expect(h.onWelcome).toHaveBeenCalledTimes(welcomeBefore);
+    expect(FakeWebSocket.instances.length).toBe(2);
+    vi.advanceTimersByTime(20_000);
+    expect(FakeWebSocket.instances.length).toBe(3);
+    const ws3 = FakeWebSocket.instances[2]!;
+    ws3.open();
+    expect(JSON.parse(ws3.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice-retry",
+      resume: true,
+      sharing: true,
+    });
+
+    // Welcome delivered while socket is CLOSING is ignored
+    ws3.readyState = FakeWebSocket.CLOSING;
+    ws3.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    expect(h.onWelcome).toHaveBeenCalledTimes(welcomeBefore);
+
+    // close() resets session state so subsequent connect() starts a clean fresh join without resume/sharing leak
+    c.close();
+    c.connect();
+    const ws4 = FakeWebSocket.instances[3]!;
+    ws4.open();
+    expect(JSON.parse(ws4.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice-retry",
+    });
+    c.close();
+  });
+
+  it("defers welcomed commit until flush succeeds, preserves rotated credentials, backs off on ws.send throws, and guards re-entrant renames", () => {
+    // 1. Initial welcome whose flush throws must NOT set welcomed=true (no bogus resume:true, MAX_INITIAL_RETRIES enforced)
+    const h1 = handlers();
+    const c1 = new SignalingClient("ABCDEFGH", "alice", h1);
+    c1.setSharing(true);
+    c1.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
+    ws1.send = () => {
+      throw new Error("flush throw");
+    };
+    ws1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    expect(h1.onWelcome).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(20_000);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({ t: "join", room: "ABCDEFGH", displayName: "alice" });
+    c1.close();
+
+    // 2. Repeated ws.send() throws on join back off and terminate cleanly at MAX_INITIAL_RETRIES (8)
+    FakeWebSocket.instances = [];
+    const h2 = handlers();
+    const c2 = new SignalingClient("ABCDEFGH", "bob", h2);
+    c2.connect();
+    for (let i = 0; i < 8; i++) {
+      const ws = FakeWebSocket.instances[i]!;
+      ws.send = () => {
+        throw new Error("broken transport");
+      };
+      ws.open();
+      if (i < 7) {
+        expect(FakeWebSocket.instances).toHaveLength(i + 1);
+        vi.advanceTimersByTime(20_000);
+      }
+    }
+    expect(c2.isFatal).toBe(true);
+    expect(h2.onError).toHaveBeenCalledWith("connection-failed", expect.any(String));
+    vi.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances).toHaveLength(8);
+
+    // 3. Reconnect welcome carrying rotated rejoinToken + password + one-time promoted hostToken whose flush aborts preserves all credentials
+    FakeWebSocket.instances = [];
+    let storedRejoin = "rtok-1";
+    let storedPassword = "PASS1";
+    const h3 = handlers();
+    const c3 = new SignalingClient("ABCDEFGH", "carol", h3, () => ({
+      rejoinToken: storedRejoin,
+      password: storedPassword,
+    }));
+    c3.connect();
+    const a1 = FakeWebSocket.instances[0]!;
+    a1.open();
+    a1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [], rejoinToken: "rtok-1" }) });
+    c3.setSharing(true);
+    a1.serverClose(1006);
+    vi.advanceTimersByTime(20_000);
+    const a2 = FakeWebSocket.instances[1]!;
+    a2.open();
+    a2.send = () => {
+      throw new Error("died mid-flush");
+    };
+    a2.onmessage?.({
+      data: JSON.stringify({
+        t: "welcome",
+        selfId: "p2",
+        peers: [],
+        host: true,
+        hostToken: "htok-promoted-1",
+        rejoinToken: "rtok-2",
+        password: "PASS2",
+      }),
+    });
+    vi.advanceTimersByTime(20_000);
+    const a3 = FakeWebSocket.instances[2]!;
+    a3.open();
+    expect(JSON.parse(a3.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "carol",
+      password: "PASS2",
+      hostToken: "htok-promoted-1",
+      rejoinToken: "rtok-2",
+      resume: true,
+      sharing: true,
+    });
+    // Subsequent welcome recognizes host=true without re-sending one-time hostToken; SignalingClient forwards cached hostToken into RoomInfo
+    storedRejoin = "rtok-3";
+    storedPassword = "PASS3";
+    a3.onmessage?.({
+      data: JSON.stringify({ t: "welcome", selfId: "p2", peers: [], host: true, rejoinToken: "rtok-3" }),
+    });
+    expect(h3.onWelcome).toHaveBeenLastCalledWith("p2", [], {
+      host: true,
+      hostToken: "htok-promoted-1",
+      rejoinToken: "rtok-3",
+      locked: false,
+    });
+    c3.close();
+
+    // 4. Re-entrant rename + reconnect inside flushPostWelcome unwind does NOT get clobbered by stale queued rename
+    FakeWebSocket.instances = [];
+    let reconnectInClosed = false;
+    const h4 = handlers();
+    const c4 = new SignalingClient("ABCDEFGH", "dave", h4);
+    h4.onStatus = vi.fn((status) => {
+      if (status === "closed" && reconnectInClosed) {
+        reconnectInClosed = false;
+        c4.rename("dave-newer");
+        c4.connect();
+        FakeWebSocket.instances.at(-1)!.open();
+      }
+    });
+    c4.connect();
+    const b1 = FakeWebSocket.instances[0]!;
+    b1.open();
+    b1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    b1.serverClose(1006);
+    vi.advanceTimersByTime(20_000);
+    const b2 = FakeWebSocket.instances[1]!;
+    b2.open();
+    c4.setSharing(true);
+    c4.rename("dave-old");
+    reconnectInClosed = true;
+    const origB2Send = b2.send.bind(b2);
+    b2.send = (data: string) => {
+      if (data.includes('"t":"state"')) {
+        b2.serverClose(1006);
+        return;
+      }
+      origB2Send(data);
+    };
+    b2.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    const b3 = FakeWebSocket.instances[2]!;
+    expect(JSON.parse(b3.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "dave-newer",
+      resume: true,
+      sharing: true,
+    });
+    b3.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    // Must NOT emit a stale rename("dave-old") reverting "dave-newer"
+    expect(b3.sent).toHaveLength(1);
+    c4.close();
   });
 
   it("returns whether rotatePassword() actually transmitted on a welcomed open socket", () => {
@@ -1066,7 +1293,7 @@ describe("SignalingClient keepalive and session resumption", () => {
     expect(c.isReady).toBe(true);
     expect(c.sendChat("after rate limit")).toBe(true);
 
-    // Disconnect: sendChat returns false and is NEVER queued into pendingMessages
+    // Disconnect: sendChat returns false and is NEVER queued across reconnect
     ws1.serverClose(1006);
     expect(c.sendChat("dropped while offline")).toBe(false);
     c.setSharing(true);
@@ -1076,9 +1303,15 @@ describe("SignalingClient keepalive and session resumption", () => {
     ws2.open();
     ws2.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "me", peers: [] }) });
 
-    // Reconnect flushes join + queued state, NOT the dropped chat message
-    expect(ws2.sent).toHaveLength(2);
-    expect(JSON.parse(ws2.sent[1]!)).toEqual({ t: "state", sharing: true });
+    // Reconnect carries sharing=true directly in join, NOT the dropped chat message or a redundant state frame
+    expect(ws2.sent).toHaveLength(1);
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice",
+      resume: true,
+      sharing: true,
+    });
 
     c.close();
     expect(c.sendChat("after close")).toBe(false);
@@ -1275,12 +1508,14 @@ describe("SignalingClient mutation & edge-case coverage", () => {
     vi.advanceTimersByTime(20_000);
     expect(FakeWebSocket.instances).toHaveLength(countAfterManual);
 
-    // close() after disconnect cancels pending reconnect, clears queue, and ignores online events
+    // close() after disconnect cancels pending reconnect, clears pending state/rename, and ignores online events
     const ws4 = FakeWebSocket.instances[countAfterManual - 1]!;
     ws4.open();
     ws4.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "me", peers: [] }) });
     ws4.serverClose(1006);
     c.signal("p2", { k: "offer", sdp: "v=0" });
+    c.setSharing(true);
+    c.rename("stale-name");
     c.close();
     vi.advanceTimersByTime(20_000);
     expect(FakeWebSocket.instances).toHaveLength(countAfterManual);
@@ -1291,7 +1526,7 @@ describe("SignalingClient mutation & edge-case coverage", () => {
     const ws5 = FakeWebSocket.instances[countAfterManual]!;
     ws5.open();
     ws5.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "me", peers: [] }) });
-    expect(ws5.sent).toHaveLength(1); // only join; old queued signal was cleared
+    expect(ws5.sent).toHaveLength(1); // only join; old queued state/rename was cleared
     c.close();
   });
 

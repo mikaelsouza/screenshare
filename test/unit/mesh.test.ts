@@ -4266,6 +4266,90 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       vi.useRealTimers();
     }
   });
+
+  it("rolls back an unanswered local offer on resume or reconnect when local sharing has stopped", async () => {
+    const signals: Array<{ to: string; data: SignalData }> = [];
+    // "zoe" > "bob" so zoe is impolite and would ignore remote offers if wedged in have-local-offer
+    const mesh = new Mesh("zoe", opts, (to, data) => signals.push({ to, data }), makeCb());
+    mesh.addMember("bob", true);
+
+    // 1. Establish initial connected link as viewer so remoteDescription is set
+    await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("bob-1", 3, true) });
+    const [pc] = FakeRTCPeerConnection.instances;
+    if (!pc) throw new Error("Expected peer connection");
+    pc.connectionState = "connected";
+
+    // 2. Zoe starts sharing (sends renegotiation offer, enters have-local-offer) while offline,
+    //    then stops sharing before any answer arrives (remote is still sharing, so link stays open).
+    await mesh.setCapture(makeCapture());
+    pc.onnegotiationneeded?.();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pc.signalingState).toBe("have-local-offer");
+
+    await mesh.setCapture(null);
+    expect(pc.closed).toBe(false);
+    expect(pc.signalingState).toBe("have-local-offer");
+
+    // 3. Signaling resumes: reconcileAfterResume calls retryUnansweredOffer -> rolls back to stable
+    //    without sending a new offer while stopped.
+    signals.length = 0;
+    mesh.reconcileAfterResume();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pc.signalingState).toBe("stable");
+    expect(signals.some((s) => s.data.k === "offer")).toBe(false);
+
+    // 4. Bob's next renegotiation offer is accepted and answered (not ignored as impolite glare).
+    await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("bob-1", 3, true) });
+    expect(signals.some((s) => s.data.k === "answer")).toBe(true);
+
+    // 5. Same rollback path via reconnectPeerIfUnhealthy (e.g. peer-state refresh while stopped)
+    await mesh.setCapture(makeCapture());
+    pc.onnegotiationneeded?.();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pc.signalingState).toBe("have-local-offer");
+    await mesh.setCapture(null);
+
+    signals.length = 0;
+    mesh.reconnectPeerIfUnhealthy("bob");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(pc.signalingState).toBe("stable");
+    expect(signals.some((s) => s.data.k === "offer")).toBe(false);
+
+    // 6. Half-open resume (no peer-joined/reconcile): LinkStallWatchdog still fires offer timeout and rolls back while stopped
+    vi.useFakeTimers();
+    try {
+      await mesh.setCapture(makeCapture());
+      pc.onnegotiationneeded?.();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pc.signalingState).toBe("have-local-offer");
+      await mesh.setCapture(null);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(pc.signalingState).toBe("stable");
+
+      // 7. Queued detachCapture while retryUnansweredOffer waits behind signalQueue still rolls back
+      await mesh.setCapture(makeCapture());
+      pc.onnegotiationneeded?.();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pc.signalingState).toBe("have-local-offer");
+      let releaseIce!: () => void;
+      const origAddIce = pc.addIceCandidate.bind(pc);
+      pc.addIceCandidate = () => new Promise<void>((r) => { releaseIce = r; });
+      const icePromise = mesh.handleSignal("bob", { k: "ice", candidate: { candidate: "c1", sdpMid: "0", sdpMLineIndex: 0 } });
+      await vi.advanceTimersByTimeAsync(0);
+      // Queue retryUnansweredOffer while isSending is still true, then detachCapture before ICE finishes
+      mesh.reconcileAfterResume();
+      await mesh.setCapture(null);
+      pc.addIceCandidate = origAddIce;
+      releaseIce();
+      await icePromise;
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pc.signalingState).toBe("stable");
+    } finally {
+      vi.useRealTimers();
+    }
+
+    mesh.close();
+  });
 });
 
 

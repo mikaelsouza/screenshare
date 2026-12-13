@@ -424,4 +424,68 @@ void describe("multi-sharer recovery (real Chrome E2E)", () => {
       await closeAll();
     }
   });
+
+  void it("converges mutual streams cleanly after offline share toggles during a WebSocket outage under latency without a zombie-offer storm", async () => {
+    const { peers, closeAll } = await openRoom(["alice", "bob"]);
+    const [alice, bob] = peers as [TestPeer, TestPeer];
+    try {
+      for (const peer of peers) {
+        const installed = await peer.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          if (!ctrl) return false;
+          ctrl.setWsDelayMs(160);
+          return true;
+        });
+        assert.equal(installed, true, `${peer.name} missing required __wsTestControl hook`);
+      }
+
+      const beforeDrop = await bob.page.evaluate(() => {
+        const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+        if (!ctrl) return null;
+        const stats = ctrl.getStats();
+        const closedCount = ctrl.dropWebSocket(9_000);
+        return { stats, closedCount };
+      });
+      assert.ok(beforeDrop !== null && beforeDrop.closedCount >= 1, "expected bob dropWebSocket to close socket");
+
+      // Alice shares while Bob is offline; Bob toggles Share repeatedly while disconnected
+      // (previously queued dead PC offers + stale state(false) and triggered a replacement cap death spiral on reconnect).
+      await sleep(300);
+      await startShare(alice);
+      for (let i = 0; i < 4; i++) {
+        await startShare(bob);
+        await sleep(250);
+        if (i < 3) {
+          await stopShare(bob);
+          await sleep(250);
+        }
+      }
+
+      // Wait for Bob's WebSocket to reconnect and receive welcome
+      const resumeDeadline = Date.now() + 25_000;
+      let resumed = false;
+      while (Date.now() < resumeDeadline) {
+        const stats = await bob.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          return ctrl ? ctrl.getStats() : null;
+        });
+        if (stats && stats.welcomeSelfIds.length > beforeDrop.stats.welcomeSelfIds.length) {
+          resumed = true;
+          break;
+        }
+        await sleep(250);
+      }
+      assert.equal(resumed, true, "bob did not reconnect and receive welcome after outage");
+
+      // Both peers must converge cleanly to live advancing video frames (and Alice should not thrash PCs)
+      await assertAllSeeSharers(peers, [alice, bob], "offline-toggles-reconnect-converged", 15_000);
+      const aliceTotalPcs = await alice.page.evaluate(() => window.__pcs.length);
+      assert.ok(
+        aliceTotalPcs <= 3,
+        `expected Alice to converge without PC replacement storm, got ${String(aliceTotalPcs)} allocated PCs`,
+      );
+    } finally {
+      await closeAll();
+    }
+  });
 });

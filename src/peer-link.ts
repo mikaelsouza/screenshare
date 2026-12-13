@@ -91,7 +91,11 @@ export class PeerLink {
     this.watchdog = new LinkStallWatchdog({
       onRestartIce: () => this.restartIceForStall(),
       onOfferTimeout: () => this.retryUnansweredOffer(),
-      onEscalateReplace: () => { if (!this.isClosed() && this.isSending) this.budget.onStalled(); },
+      onEscalateReplace: () => {
+        if (this.isClosed()) return;
+        if (this.isSending) this.budget.onStalled();
+        else this.retryUnansweredOffer();
+      },
     });
     this.pc = new RTCPeerConnection({ iceServers: opts.iceServers, bundlePolicy: "max-bundle", rtcpMuxPolicy: "require" });
 
@@ -206,13 +210,14 @@ export class PeerLink {
   }
 
   retryUnansweredOffer(): void {
-    if (this.isClosed() || !this.isSending || this.makingOffer || this.pc.signalingState !== "have-local-offer") return;
-    if (this.pc.remoteDescription === null) { this.budget.onStalled(); return; }
+    if (this.isClosed() || this.makingOffer || this.pc.signalingState !== "have-local-offer") return;
+    if (this.isSending && this.pc.remoteDescription === null) { this.budget.onStalled(); return; }
     void this.enqueueSignal(async () => {
-      if (this.isClosed() || !this.isSending || this.pc.signalingState !== "have-local-offer") return;
+      if (this.isClosed() || this.makingOffer || this.pc.signalingState !== "have-local-offer") return;
       this.offerPending = true;
       await this.rollbackLocalOffer();
-      this.flushPendingOffer();
+      if (this.isSending) this.flushPendingOffer();
+      else this.syncWatchdog();
     });
   }
 
