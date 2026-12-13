@@ -45,7 +45,13 @@ header.app-bar {
   border-bottom: 1px solid var(--border-color);
 }
 footer.app-bar {
+  position: relative;
   border-top: 1px solid var(--border-color);
+  height: auto;
+  min-height: 52px;
+  padding: 9px 16px;
+  flex-wrap: wrap;
+  row-gap: 8px;
 }
 
 /* Primitive 2: Card / Popover */
@@ -314,8 +320,13 @@ footer.app-bar {
   }
   #room-bar,
   .invite-anchor,
-  .roster-anchor {
+  .roster-anchor,
+  #live-controls .popover-anchor {
     position: static;
+  }
+  footer.app-bar {
+    padding: 9px 12px;
+    gap: 8px;
   }
   #invite-menu,
   #roster {
@@ -416,6 +427,17 @@ footer.app-bar {
 }
 #degradation-menu {
   width: 268px;
+}
+@media (max-width: 680px) {
+  #preset-menu,
+  #codec-menu,
+  #degradation-menu {
+    bottom: calc(100% + 4px);
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-width: none;
+  }
 }
 .popover-head,
 .roster-head {
@@ -1009,12 +1031,15 @@ footer.app-bar {
 #live-controls {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
 .share-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   margin-left: auto;
+  flex-shrink: 0;
 }

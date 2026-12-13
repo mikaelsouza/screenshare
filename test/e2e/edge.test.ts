@@ -600,6 +600,108 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
     }
   });
 
+  await it("wraps streaming footer controls cleanly on narrow viewports without overlapping Stop sharing or clipping popovers", async () => {
+    const viewports: Array<[number, number]> = [
+      [800, 600],
+      [600, 720],
+      [500, 720],
+      [390, 844],
+    ];
+    try {
+      await host.click("#share");
+      await waitFor(host, () => document.getElementById("share")?.textContent === "Stop sharing", {
+        label: "host starts sharing for narrow footer test",
+      });
+      await host.hover('.tile[data-peer="__self"]');
+      await host.click('.tile[data-peer="__self"] .tile-hide-self');
+      await waitFor(host, () => document.getElementById("toggle-preview")?.hidden === false, {
+        label: "#toggle-preview visible for worst-case footer width",
+      });
+
+      for (const [width, height] of viewports) {
+        await host.setViewportSize({ width, height });
+        const metrics = await host.evaluate(() => {
+          const ids = ["preset-btn", "codec-btn", "degradation-btn", "toggle-preview", "mute-audio", "share"];
+          const controlsRect = document.getElementById("controls")?.getBoundingClientRect();
+          const buttons = ids.map((id) => {
+            const el = document.getElementById(id);
+            if (!el || el.hidden) throw new Error(`Missing visible footer button #${id}`);
+            const rect = el.getBoundingClientRect();
+            const topEl = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            const unobstructed = Boolean(topEl && (topEl === el || el.contains(topEl)));
+            return {
+              id,
+              left: rect.left,
+              right: rect.right,
+              top: rect.top,
+              bottom: rect.bottom,
+              unobstructed,
+            };
+          });
+          return {
+            controlsHeight: Math.round(controlsRect?.height ?? 0),
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            buttons,
+          };
+        });
+
+        assert.ok(
+          metrics.scrollWidth <= metrics.innerWidth,
+          `streaming horizontal overflow at ${String(width)}x${String(height)}: ${String(metrics.scrollWidth)} > ${String(metrics.innerWidth)}`,
+        );
+        if (width >= 800) {
+          assert.equal(metrics.controlsHeight, 52, `streaming desktop footer height at ${String(width)}x${String(height)}`);
+        }
+        for (const btn of metrics.buttons) {
+          assert.equal(btn.unobstructed, true, `#${btn.id} was obstructed at ${String(width)}x${String(height)}`);
+          assert.ok(
+            btn.left >= -0.5 && btn.right <= metrics.innerWidth + 0.5,
+            `#${btn.id} overflowed viewport at ${String(width)}x${String(height)}`,
+          );
+        }
+        for (let i = 0; i < metrics.buttons.length; i++) {
+          for (let j = i + 1; j < metrics.buttons.length; j++) {
+            const a = metrics.buttons[i]!;
+            const b = metrics.buttons[j]!;
+            const overlaps = a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+            assert.equal(overlaps, false, `#${a.id} overlapped #${b.id} at ${String(width)}x${String(height)}`);
+          }
+        }
+
+        await host.click("#degradation-btn");
+        const pop = await host.evaluate(() => {
+          const menu = document.getElementById("degradation-menu");
+          if (!menu || menu.hidden) throw new Error("Expected #degradation-menu to open");
+          const rect = menu.getBoundingClientRect();
+          return {
+            left: rect.left,
+            right: rect.right,
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+          };
+        });
+        assert.ok(pop.left >= -0.5 && pop.right <= pop.innerWidth + 0.5, `#degradation-menu clipped at ${String(width)}x${String(height)}`);
+        assert.ok(pop.scrollWidth <= pop.innerWidth, `#degradation-menu caused overflow at ${String(width)}x${String(height)}`);
+        await host.click("#degradation-btn");
+      }
+
+      // At 390x844, clicking #mute-audio and #share ("Stop sharing") must work directly without interception.
+      await host.click("#mute-audio");
+      assert.equal(await host.getAttribute("#mute-audio", "aria-pressed"), "true");
+      await host.click("#share");
+      await waitFor(host, () => document.getElementById("share")?.textContent === "Share screen", {
+        label: "host stops sharing from 390x844 viewport",
+      });
+      const afterStopHeight = await host.evaluate(() => Math.round(document.getElementById("controls")?.getBoundingClientRect().height ?? 0));
+      assert.equal(afterStopHeight, 52, "footer returns to 52px after stopping share at 390x844");
+    } finally {
+      const stillSharing = await host.evaluate(() => document.getElementById("share")?.textContent === "Stop sharing").catch(() => false);
+      if (stillSharing) await host.click("#share").catch(() => {});
+      await host.setViewportSize({ width: 1280, height: 720 });
+    }
+  });
+
   await it("returns to the lobby when clicking the top-left Screenshare brand title", async () => {
     assert.equal(
       await host.evaluate(() => (document.getElementById("brand-home") as HTMLButtonElement | null)?.disabled),
