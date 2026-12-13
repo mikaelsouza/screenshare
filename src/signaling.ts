@@ -62,6 +62,7 @@ const POLICY_VIOLATION = 1008;
 const MESSAGE_TOO_BIG = 1009;
 const MAX_CAPACITY_RETRIES = 5;
 const MAX_INITIAL_RETRIES = 8;
+const MAX_PENDING_MESSAGES = 64;
 
 const FATAL_ERROR_CODES: ReadonlySet<string> = new Set([
   "bad-password",
@@ -92,12 +93,9 @@ export class SignalingClient {
   private currentSelfId: PeerId | null = null;
   private sharing = false;
   private lastReceivedAt = 0;
-  /** Values sent in the current socket's join frame, to avoid redundant post-welcome flushes. */
   private joinSentSharing: boolean | undefined = undefined;
-  private joinSentDisplayName: string | null = null;
-  /** Latest sharing state / display name updated while disconnected or awaiting welcome. */
-  private pendingState: boolean | null = null;
-  private pendingRename: string | null = null;
+  private serverSharing: boolean | null = null;
+  private pendingMessages: ClientMessage[] = [];
   /** Credentials from a server-committed welcome whose post-welcome flush aborted before onWelcome. */
   private pendingRejoinToken: string | undefined = undefined;
   private pendingPassword: string | undefined = undefined;
@@ -138,9 +136,8 @@ export class SignalingClient {
 
   private clearPendingBuffers(): void {
     this.joinSentSharing = undefined;
-    this.joinSentDisplayName = null;
-    this.pendingState = null;
-    this.pendingRename = null;
+    this.serverSharing = null;
+    this.pendingMessages = [];
     this.pendingRejoinToken = undefined;
     this.pendingPassword = undefined;
     this.pendingHostToken = undefined;
@@ -190,7 +187,7 @@ export class SignalingClient {
     this.lastError = null;
     this.socketWelcomed = false;
     this.joinSentSharing = undefined;
-    this.joinSentDisplayName = null;
+    this.serverSharing = null;
     this.clearReconnectTimer();
     this.detachCurrentSocket();
     this.handlers.onStatus("connecting");
@@ -215,10 +212,7 @@ export class SignalingClient {
       this.handlers.onStatus("open");
       if (!this.isActiveOpenSocket(ws)) return;
       const joinMsg = this.buildJoinMessage();
-      this.joinSentDisplayName = this.displayName;
       this.joinSentSharing = this.welcomed ? this.sharing : undefined;
-      this.pendingRename = null;
-      if (this.welcomed) this.pendingState = null;
       this.sendRaw(joinMsg);
       if (this.isActiveOpenSocket(ws)) this.startPing();
     };
@@ -239,6 +233,7 @@ export class SignalingClient {
     ws.onclose = (ev): void => {
       if (this.ws !== ws) return;
       this.socketWelcomed = false;
+      this.serverSharing = null;
       this.stopPing();
       // Closed on purpose: whoever closed it has already said what happened, e.g. that
       // the host removed us, and "Connection closed" would overwrite it.
@@ -299,55 +294,35 @@ export class SignalingClient {
     return (this.started || this.welcomed) && !this.closedByUs && !this.fatal;
   }
 
-  private storePending(msg: ClientMessage): void {
-    if (msg.t === "state") this.pendingState = msg.sharing;
-    else if (msg.t === "rename") this.pendingRename = msg.displayName;
-  }
-
-  private restorePendingIfCurrent(msg: Extract<ClientMessage, { t: "state" | "rename" }>): void {
-    if (!this.canQueuePending() || this.socketWelcomed) return;
-    if (msg.t === "state") {
-      if (this.pendingState === null && this.sharing === msg.sharing && this.joinSentSharing !== msg.sharing) {
-        this.pendingState = msg.sharing;
-      }
-      return;
-    }
-    if (this.pendingRename === null && this.displayName === msg.displayName && this.joinSentDisplayName !== msg.displayName) {
-      this.pendingRename = msg.displayName;
-    }
-  }
-
-  private flushPostWelcome(ws: WebSocket, sameSelf: boolean): boolean {
-    const serverSharing = sameSelf && this.joinSentSharing === true;
-    const serverName = this.joinSentDisplayName ?? this.displayName;
-    const desiredSharing = this.pendingState ?? this.sharing;
-    const queuedRename = this.pendingRename;
-    this.pendingState = null;
-    this.pendingRename = null;
-
-    const toSend: Array<Extract<ClientMessage, { t: "state" | "rename" }>> = [];
-    if (desiredSharing !== serverSharing) toSend.push({ t: "state", sharing: desiredSharing });
-    if (queuedRename !== null && queuedRename !== serverName) toSend.push({ t: "rename", displayName: queuedRename });
-
-    for (let i = 0; i < toSend.length; i++) {
-      const sent = this.sendRaw(toSend[i]!);
+  private flushPendingQueue(ws: WebSocket, sameSelf: boolean): boolean {
+    const queued = this.pendingMessages;
+    this.pendingMessages = [];
+    for (let i = 0; i < queued.length; i++) {
+      const msg = queued[i]!;
+      if (!sameSelf && msg.t === "signal") continue;
+      const sent = this.sendRaw(msg);
       if (!sent || !this.socketWelcomed || !this.isActiveOpenSocket(ws)) {
         if (this.ws === ws) this.socketWelcomed = false;
-        for (let j = sent ? i + 1 : i; j < toSend.length; j++) this.restorePendingIfCurrent(toSend[j]!);
+        if (this.canQueuePending() && !this.socketWelcomed) {
+          const remaining = queued.slice(sent ? i + 1 : i);
+          this.pendingMessages = [...remaining, ...this.pendingMessages].slice(-MAX_PENDING_MESSAGES);
+        }
         return false;
       }
+      if (msg.t === "state") this.serverSharing = msg.sharing;
     }
     return true;
   }
 
   private handleWelcome(msg: Extract<ServerMessage, { t: "welcome" }>, ws: WebSocket): void {
     if (!this.isActiveOpenSocket(ws)) return;
-    const sameSelf = this.currentSelfId !== null && this.currentSelfId === msg.selfId;
+    const sameSelf = this.currentSelfId === null || this.currentSelfId === msg.selfId;
     if (typeof msg.rejoinToken === "string") this.pendingRejoinToken = msg.rejoinToken;
     if (typeof msg.password === "string") this.pendingPassword = msg.password;
     if (typeof msg.hostToken === "string") this.pendingHostToken = msg.hostToken;
     this.socketWelcomed = true;
-    if (!this.flushPostWelcome(ws, sameSelf)) return;
+    this.serverSharing = this.currentSelfId !== null && sameSelf && this.joinSentSharing === true;
+    if (!this.flushPendingQueue(ws, sameSelf)) return;
 
     const effectiveHostToken = typeof msg.hostToken === "string"
       ? msg.hostToken
@@ -417,7 +392,7 @@ export class SignalingClient {
   private handleSendFailure(): void {
     this.socketWelcomed = false;
     this.joinSentSharing = undefined;
-    this.joinSentDisplayName = null;
+    this.serverSharing = null;
     this.detachCurrentSocket();
     if (this.closedByUs || this.fatal) return;
     this.handlers.onStatus("closed");
@@ -439,13 +414,13 @@ export class SignalingClient {
   send(msg: ClientMessage): void {
     if (msg.t === "state") this.sharing = msg.sharing;
     else if (msg.t === "rename") this.displayName = msg.displayName;
-    if (this.socketWelcomed && this.sendRaw(msg)) return;
-    if (this.canQueuePending()) {
-      // Coalesce latest room state/rename across reconnects; never queue ephemeral
-      // WebRTC signals (offer/answer/ice) because PeerConnections closed or replaced
-      // while offline would replay zombie offers on reconnect and trigger a replacement
-      // storm. On welcome, reconcileAfterResume() cleanly rebuilds unhealthy links.
-      this.storePending(msg);
+    if (this.socketWelcomed && this.sendRaw(msg)) {
+      if (msg.t === "state") this.serverSharing = msg.sharing;
+      return;
+    }
+    if (this.canQueuePending() && (msg.t === "signal" || msg.t === "state" || msg.t === "rename")) {
+      if (this.pendingMessages.length >= MAX_PENDING_MESSAGES) this.pendingMessages.shift();
+      this.pendingMessages.push(msg);
     }
   }
 
@@ -453,9 +428,29 @@ export class SignalingClient {
     this.send({ t: "signal", to, data });
   }
 
+  /**
+   * Send an ephemeral WebRTC signal only when the signaling socket is ready.
+   * Never queued across disconnects so PeerConnections closed or replaced while
+   * offline cannot replay zombie offers/ICE and trigger replacement storms.
+   */
+  sendLiveSignal(to: PeerId, data: SignalData): boolean {
+    return this.isReady && this.sendRaw({ t: "signal", to, data });
+  }
+
   setSharing(sharing: boolean): void {
     this.sharing = sharing;
     this.send({ t: "state", sharing });
+  }
+
+  /**
+   * Update latest sharing state for reconnection `join` frames and emit `state`
+   * immediately only while connected and when the server's view differs. Never
+   * buffers historical start/stop toggles across disconnects.
+   */
+  syncSharing(sharing: boolean): void {
+    this.sharing = sharing;
+    if (!this.isReady || this.serverSharing === sharing) return;
+    if (this.sendRaw({ t: "state", sharing })) this.serverSharing = sharing;
   }
 
   /** Host only: remove someone from the room. */

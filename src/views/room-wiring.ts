@@ -107,10 +107,8 @@ function handleInPlaceResume(
   }
 
   const cap = state.getCapture();
-  if (cap) {
-    state.getClient()?.setSharing(true);
-    if (!tileView.getVideo(SELF_TILE)) tileView.renderSelfPreview(cap.stream);
-  }
+  state.getClient()?.syncSharing(Boolean(cap));
+  if (cap && !tileView.getVideo(SELF_TILE)) tileView.renderSelfPreview(cap.stream);
 
   session.members.clear();
   const newPeers: PeerInfo[] = [];
@@ -162,7 +160,7 @@ function handleFreshWelcome(
       degradation: currentDegradation(),
       jitterBufferTargetMs: 150,
     },
-    (to, data) => state.getClient()?.signal(to, data),
+    (to, data) => { state.getClient()?.sendLiveSignal(to, data); },
     {
       onRemoteStream: (peerId, stream) => {
         if (session.members.get(peerId)?.sharing !== true) return;
@@ -196,7 +194,7 @@ function handleFreshWelcome(
   actions.setStatus(session.connectedRoomStatusText(code), "info");
   const cap = state.getCapture();
   if (cap) {
-    state.getClient()?.setSharing(true);
+    state.getClient()?.syncSharing(true);
     if (!tileView.getVideo(SELF_TILE)) tileView.renderSelfPreview(cap.stream);
     void newMesh.setCapture(cap).catch((err: unknown) => {
       if (state.getMesh() !== newMesh || state.getCapture() !== cap) return;
