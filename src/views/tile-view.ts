@@ -3,13 +3,7 @@ import { SELF_TILE, type TileController } from "../controllers/tile-controller";
 import { computeVolumeState } from "../ui-model";
 import type { UiElements } from "./dom";
 import { createIcon, setButtonIcon } from "./icons";
-
-interface BoostAudioPipe {
-  stream: MediaStream;
-  source: MediaStreamAudioSourceNode;
-  gain: GainNode;
-  compressor?: DynamicsCompressorNode;
-}
+import { AudioBoostManager } from "./tile-audio";
 
 interface TileControlElements {
   wrap: HTMLElement;
@@ -37,14 +31,16 @@ export class TileView {
   private readonly healthEls = new Map<PeerId, HTMLElement>();
   private readonly observers = new Map<PeerId, IntersectionObserver>();
   private readonly unmutePrompts = new Map<PeerId, HTMLElement>();
+  private readonly autoplayMuted = new Set<PeerId>();
+  private readonly playbackGen = new Map<PeerId, number>();
   private readonly controls = new Map<PeerId, TileControlElements>();
-  private readonly boostPipes = new Map<PeerId, BoostAudioPipe>();
-  private sharedAudioCtx: AudioContext | null = null;
+  private readonly audioBoost: AudioBoostManager;
 
   constructor(ui: UiElements, ctrl: TileController, cb: TileViewCallbacks) {
     this.ui = ui;
     this.ctrl = ctrl;
     this.cb = cb;
+    this.audioBoost = new AudioBoostManager(() => this.reapplyAllAudio(false));
   }
 
   getVideo(peerId: PeerId): HTMLVideoElement | undefined {
@@ -184,85 +180,46 @@ export class TileView {
     if (want !== null) this.cb.onViewingChange(peerId, want);
   }
 
-  private getSharedAudioContext(): AudioContext | null {
-    const AudioContextClass = window.AudioContext;
-    if (!AudioContextClass) return null;
-    if (!this.sharedAudioCtx || this.sharedAudioCtx.state === "closed") {
-      try {
-        this.sharedAudioCtx = new AudioContextClass({ latencyHint: "interactive" });
-      } catch {
-        this.sharedAudioCtx = new AudioContextClass();
-      }
-    }
-    if (this.sharedAudioCtx.state === "suspended") {
-      void this.sharedAudioCtx.resume().catch(() => {});
-    }
-    return this.sharedAudioCtx;
+  private isAutoplayMuted(peerId: PeerId): boolean {
+    const btn = this.unmutePrompts.get(peerId);
+    if (btn?.dataset["blocked"] === "true") return false;
+    return this.autoplayMuted.has(peerId) || btn !== undefined;
   }
 
-  private setupBoostPipe(peerId: PeerId, stream: MediaStream): BoostAudioPipe | null {
-    const existing = this.boostPipes.get(peerId);
-    if (existing) {
-      if (existing.stream === stream) return existing;
-      this.teardownBoostPipe(peerId);
-    }
-    if (stream.getAudioTracks().length === 0) return null;
-    try {
-      const ctx = this.getSharedAudioContext();
-      if (!ctx) return null;
-      const source = ctx.createMediaStreamSource(stream);
-      const gain = ctx.createGain();
-      const compressor = ctx.createDynamicsCompressor();
-      compressor.threshold.value = -6;
-      compressor.knee.value = 6;
-      compressor.ratio.value = 12;
-      compressor.attack.value = 0.003;
-      compressor.release.value = 0.1;
-      source.connect(gain);
-      gain.connect(compressor);
-      compressor.connect(ctx.destination);
-      const pipe: BoostAudioPipe = { stream, source, gain, compressor };
-      this.boostPipes.set(peerId, pipe);
-      return pipe;
-    } catch (err) {
-      console.warn(`[main] Web Audio boost setup failed for ${peerId}`, err);
-      return null;
+  private bumpPlaybackGen(peerId: PeerId): number {
+    const gen = (this.playbackGen.get(peerId) ?? 0) + 1;
+    this.playbackGen.set(peerId, gen);
+    return gen;
+  }
+
+  private reapplyAllAudio(tryResume: boolean): void {
+    for (const id of this.videos.keys()) {
+      if (id !== SELF_TILE) this.applyAudio(id, tryResume);
     }
   }
 
   teardownBoostPipe(peerId: PeerId): void {
-    const pipe = this.boostPipes.get(peerId);
-    if (!pipe) return;
-    try {
-      pipe.gain.disconnect();
-      pipe.source.disconnect();
-      pipe.compressor?.disconnect();
-    } catch {}
-    this.boostPipes.delete(peerId);
+    this.audioBoost.teardown(peerId);
   }
 
-  applyAudio(peerId: PeerId): void {
+  applyAudio(peerId: PeerId, tryResume = true): void {
     if (peerId === SELF_TILE) return;
     const video = this.videos.get(peerId);
     if (!video) return;
     const s = this.ctrl.listeningFor(peerId);
-    const isSilent = s.muted || this.ctrl.isPaused(peerId) || this.unmutePrompts.has(peerId);
+    const isSilent = s.muted || this.ctrl.isPaused(peerId) || this.unmutePrompts.has(peerId) || this.autoplayMuted.has(peerId);
     const stream = video.srcObject instanceof MediaStream ? video.srcObject : null;
-    video.volume = Math.max(0, Math.min(1, s.volume));
+    this.audioBoost.apply(peerId, video, stream, s.volume, isSilent, tryResume);
+  }
 
-    if (s.volume > 1 && !isSilent && stream && stream.getAudioTracks().length > 0) {
-      const pipe = this.setupBoostPipe(peerId, stream);
-      if (pipe) {
-        video.muted = true;
-        pipe.gain.gain.value = s.volume;
-        const ctx = this.getSharedAudioContext();
-        if (ctx?.state === "suspended") void ctx.resume().catch(() => {});
-        return;
-      }
-    }
-    video.muted = isSilent;
-    const pipe = this.boostPipes.get(peerId);
-    if (pipe) pipe.gain.gain.value = 0;
+  private afterAudioControlChange(peerId: PeerId): void {
+    const blocked = this.unmutePrompts.get(peerId)?.dataset["blocked"] === "true";
+    if (!blocked) this.bumpPlaybackGen(peerId);
+    this.dismissUnmutePrompt(peerId, false);
+    this.applyAudio(peerId);
+    this.renderTileControls(peerId);
+    const v = this.videos.get(peerId);
+    if (v && v.srcObject !== null && !blocked && v.paused && !this.ctrl.isPaused(peerId)) this.startPlayback(v, peerId);
   }
 
   private buildPipButton(peerId: PeerId): HTMLButtonElement | undefined {
@@ -301,10 +258,17 @@ export class TileView {
 
     const pauseBtn = this.makeBtn("tile-pause", () => this.setPaused(peerId, !this.ctrl.isPaused(peerId)));
     const muteBtn = this.makeBtn("tile-mute", () => {
+      if (this.isAutoplayMuted(peerId)) {
+        this.ctrl.setMuted(peerId, false);
+        this.dismissUnmutePrompt(peerId, false);
+        this.applyAudio(peerId);
+        this.renderTileControls(peerId);
+        const v = this.videos.get(peerId);
+        if (v && v.srcObject !== null) this.startPlayback(v, peerId);
+        return;
+      }
       this.ctrl.toggleMute(peerId);
-      this.dismissUnmutePrompt(peerId, false);
-      this.applyAudio(peerId);
-      this.renderTileControls(peerId);
+      this.afterAudioControlChange(peerId);
     });
 
     const volume = document.createElement("input");
@@ -315,9 +279,7 @@ export class TileView {
     volume.step = "1";
     volume.addEventListener("input", () => {
       this.ctrl.setVolumeFromSlider(peerId, Number(volume.value));
-      this.dismissUnmutePrompt(peerId, false);
-      this.applyAudio(peerId);
-      this.renderTileControls(peerId);
+      this.afterAudioControlChange(peerId);
     });
 
     const fitBtn = this.makeBtn("tile-fit", () => {
@@ -365,12 +327,13 @@ export class TileView {
     const isPaused = this.ctrl.isPaused(peerId);
     const name = this.ctrl.getName(peerId, "this stream");
     c.wrap.dataset["paused"] = String(isPaused);
-    this.renderAudioControls(c, audioState, isPaused, name);
+    this.renderAudioControls(c, peerId, audioState, isPaused, name);
     this.renderViewControls(c, peerId, name);
   }
 
   private renderAudioControls(
     c: TileControlElements,
+    peerId: PeerId,
     audioState: { volume: number; muted: boolean },
     isPaused: boolean,
     name: string,
@@ -379,9 +342,10 @@ export class TileView {
     c.pauseBtn.title = isPaused ? `Resume ${name}` : `Pause ${name}. Stops their video being sent to you.`;
     c.pauseBtn.setAttribute("aria-label", isPaused ? `Resume ${name}` : `Pause ${name}`);
 
-    const silent = audioState.muted || isPaused;
+    const autoplaySilenced = this.isAutoplayMuted(peerId);
+    const silent = audioState.muted || isPaused || autoplaySilenced;
     setButtonIcon(c.muteBtn, silent ? "volumeOff" : "volumeOn");
-    c.muteBtn.title = isPaused ? `${name} is paused` : audioState.muted ? `Unmute ${name}` : `Mute ${name}`;
+    c.muteBtn.title = isPaused ? `${name} is paused` : silent ? `Unmute ${name}` : `Mute ${name}`;
     c.muteBtn.setAttribute("aria-label", c.muteBtn.title);
     c.muteBtn.disabled = isPaused;
 
@@ -446,34 +410,62 @@ export class TileView {
   }
 
   startPlayback(video: HTMLVideoElement, peerId: PeerId): void {
+    const gen = this.bumpPlaybackGen(peerId);
     if (this.ctrl.isPaused(peerId)) {
       video.pause();
       return;
     }
+    const isCurrent = (): boolean =>
+      this.playbackGen.get(peerId) === gen &&
+      this.videos.get(peerId) === video &&
+      !this.ctrl.isPaused(peerId);
     this.cb.runBackground(
-      video.play().catch(() => {
-        if (this.videos.get(peerId) !== video || this.ctrl.isPaused(peerId)) return;
-        video.muted = true;
-        return video.play().then(
-          () => {
-            if (this.videos.get(peerId) === video && !this.ctrl.isPaused(peerId)) {
+      video.play().then(
+        () => {
+          if (!isCurrent()) return;
+          if (this.unmutePrompts.get(peerId)?.dataset["blocked"] === "true") {
+            this.dismissUnmutePrompt(peerId);
+            if (video.muted && !this.ctrl.listeningFor(peerId).muted) {
+              this.autoplayMuted.add(peerId);
               this.showUnmutePrompt(video, peerId, false);
+            } else {
+              this.renderTileControls(peerId);
             }
-          },
-          () => {
-            if (this.videos.get(peerId) === video && !this.ctrl.isPaused(peerId)) {
+          } else if (this.autoplayMuted.has(peerId)) {
+            this.showUnmutePrompt(video, peerId, false);
+          } else if (!video.muted && this.unmutePrompts.has(peerId)) {
+            this.dismissUnmutePrompt(peerId);
+            this.renderTileControls(peerId);
+          }
+        },
+        () => {
+          if (!isCurrent()) return;
+          if (!this.ctrl.listeningFor(peerId).muted) this.autoplayMuted.add(peerId);
+          video.muted = true;
+          this.audioBoost.silence(peerId);
+          this.renderTileControls(peerId);
+          return video.play().then(
+            () => {
+              if (isCurrent()) this.showUnmutePrompt(video, peerId, false);
+            },
+            () => {
+              if (!isCurrent()) return;
+              this.autoplayMuted.delete(peerId);
               this.showUnmutePrompt(video, peerId, true);
-            }
-          },
-        );
-      }),
+            },
+          );
+        },
+      ),
     );
   }
 
   private showUnmutePrompt(video: HTMLVideoElement, peerId: PeerId, playbackBlocked: boolean): void {
     const wrap = video.closest(".tile");
     if (!wrap || wrap.querySelector(".tile-unmute")) return;
-    if (!playbackBlocked && this.ctrl.listeningFor(peerId).muted) return;
+    if (!playbackBlocked && this.ctrl.listeningFor(peerId).muted) {
+      this.autoplayMuted.delete(peerId);
+      return;
+    }
 
     const btn = document.createElement("button");
     btn.type = "button";
@@ -495,12 +487,14 @@ export class TileView {
     });
     wrap.append(btn);
     this.unmutePrompts.set(peerId, btn);
+    this.renderTileControls(peerId);
   }
 
   dismissUnmutePrompt(peerId: PeerId, includeBlocked = true): void {
     const btn = this.unmutePrompts.get(peerId);
+    if (btn && !includeBlocked && btn.dataset["blocked"] === "true") return;
+    this.autoplayMuted.delete(peerId);
     if (!btn) return;
-    if (!includeBlocked && btn.dataset["blocked"] === "true") return;
     btn.remove();
     this.unmutePrompts.delete(peerId);
   }
@@ -511,6 +505,8 @@ export class TileView {
     this.observers.get(peerId)?.disconnect();
     this.observers.delete(peerId);
     this.dismissUnmutePrompt(peerId);
+    this.autoplayMuted.delete(peerId);
+    this.playbackGen.delete(peerId);
     if (document.pictureInPictureElement === video) {
       this.cb.runBackground(document.exitPictureInPicture());
     }
@@ -550,6 +546,8 @@ export class TileView {
 
   clearAll(): void {
     for (const id of [...this.videos.keys()]) this.removeTile(id);
-    for (const id of [...this.boostPipes.keys()]) this.teardownBoostPipe(id);
+    this.audioBoost.teardownAll();
+    this.autoplayMuted.clear();
+    this.playbackGen.clear();
   }
 }

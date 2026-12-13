@@ -1318,6 +1318,193 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
     }
   });
 
+  await it("falls back to native unmuted audio when boosted AudioContext suspends and unmutes cleanly via .tile-mute after autoplay block", async () => {
+    if (!browser) throw new Error("Browser not initialized");
+    const sharerCtx = await browser.newContext();
+    const boostViewerCtx = await browser.newContext();
+    const autoplayViewerCtx = await browser.newContext();
+    try {
+      await sharerCtx.addInitScript(INSTRUMENT);
+      await boostViewerCtx.addInitScript(INSTRUMENT);
+      await boostViewerCtx.addInitScript(() => {
+        const w = window as unknown as {
+          __audioContexts: AudioContext[];
+          __gainNodes: GainNode[];
+        };
+        w.__audioContexts = [];
+        w.__gainNodes = [];
+        const NativeAC = window.AudioContext;
+        const WrappedAC = function (this: AudioContext, opts?: AudioContextOptions): AudioContext {
+          const ctx = opts ? new NativeAC(opts) : new NativeAC();
+          w.__audioContexts.push(ctx);
+          const origCreateGain = ctx.createGain.bind(ctx);
+          ctx.createGain = () => {
+            const g = origCreateGain();
+            w.__gainNodes.push(g);
+            return g;
+          };
+          return ctx;
+        } as unknown as typeof AudioContext;
+        WrappedAC.prototype = NativeAC.prototype;
+        window.AudioContext = WrappedAC;
+      });
+      await autoplayViewerCtx.addInitScript(INSTRUMENT);
+      await autoplayViewerCtx.addInitScript(() => {
+        let activated = false;
+        const markActivated = (): void => {
+          activated = true;
+        };
+        window.addEventListener("pointerdown", markActivated, true);
+        window.addEventListener("click", markActivated, true);
+        const origPlay = Reflect.get(HTMLMediaElement.prototype, "play");
+        HTMLMediaElement.prototype.play = function (this: HTMLMediaElement): Promise<void> {
+          if (!activated && !this.muted) {
+            return Promise.reject(
+              new DOMException("play() failed because the user didn't interact with the document first.", "NotAllowedError"),
+            );
+          }
+          if (!activated && this.muted) {
+            return new Promise<void>((resolve, reject) => {
+              setTimeout(() => {
+                origPlay.call(this).then(resolve, reject);
+              }, 60);
+            });
+          }
+          return origPlay.call(this);
+        };
+      });
+
+      const sharerPage = await sharerCtx.newPage();
+      const boostViewer = await boostViewerCtx.newPage();
+      const autoplayViewer = await autoplayViewerCtx.newPage();
+
+      await sharerPage.goto(BASE_URL);
+      await sharerPage.fill("#display-name", "AudioHost");
+      await sharerPage.click("#create");
+      await waitFor(sharerPage, inRoom, { label: "AudioHost to create room" });
+      const audioInvite = await readHostInvite(sharerPage);
+      await sharerPage.click("#share");
+      await waitFor(
+        sharerPage,
+        () => document.getElementById("share")?.textContent === "Stop sharing",
+        { label: "AudioHost to start sharing" },
+      );
+
+      // 1. Boost viewer joins via click (user activation), boosts to 175%, suspends AudioContext, then resumes.
+      await boostViewer.goto(BASE_URL);
+      await boostViewer.fill("#display-name", "BoostViewer");
+      await joinWith(boostViewer, audioInvite);
+      await waitFor(boostViewer, inRoom, { label: "BoostViewer to join room" });
+      await framesGrow(boostViewer, "BoostViewer receiving AudioHost");
+
+      const boostSlider = boostViewer.locator(".tile:not([data-peer='__self__']) .tile-volume").first();
+      await boostSlider.evaluate((el) => {
+        const input = el as HTMLInputElement;
+        input.value = "175";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      await waitFor(
+        boostViewer,
+        () => {
+          const w = window as unknown as { __audioContexts: AudioContext[]; __gainNodes: GainNode[] };
+          const v = document.querySelector<HTMLVideoElement>(".tile:not([data-peer='__self__']) video");
+          const ctx = w.__audioContexts.at(-1);
+          const gain = w.__gainNodes.at(-1);
+          return Boolean(v && ctx?.state === "running" && v.muted && gain && Math.abs(gain.gain.value - 1.75) < 0.05);
+        },
+        { label: "BoostViewer to engage 1.75x Web Audio boost" },
+      );
+
+      // Simulate OS sleep / headset switch / background interruption suspending AudioContext.
+      await boostViewer.evaluate(async () => {
+        const w = window as unknown as { __audioContexts: AudioContext[] };
+        await w.__audioContexts.at(-1)?.suspend();
+      });
+      await waitFor(
+        boostViewer,
+        () => {
+          const w = window as unknown as { __audioContexts: AudioContext[]; __gainNodes: GainNode[] };
+          const v = document.querySelector<HTMLVideoElement>(".tile:not([data-peer='__self__']) video");
+          const ctx = w.__audioContexts.at(-1);
+          const gain = w.__gainNodes.at(-1);
+          return Boolean(
+            v &&
+              ctx?.state === "suspended" &&
+              !v.muted &&
+              v.volume === 1 &&
+              gain &&
+              gain.gain.value === 0,
+          );
+        },
+        { label: "BoostViewer to fall back to unmuted native audio when AudioContext suspends" },
+      );
+
+      // Resuming AudioContext must automatically switch back to 1.75x Web Audio boost via statechange.
+      await boostViewer.evaluate(async () => {
+        const w = window as unknown as { __audioContexts: AudioContext[] };
+        await w.__audioContexts.at(-1)?.resume();
+      });
+      await waitFor(
+        boostViewer,
+        () => {
+          const w = window as unknown as { __audioContexts: AudioContext[]; __gainNodes: GainNode[] };
+          const v = document.querySelector<HTMLVideoElement>(".tile:not([data-peer='__self__']) video");
+          const ctx = w.__audioContexts.at(-1);
+          const gain = w.__gainNodes.at(-1);
+          return Boolean(v && ctx?.state === "running" && v.muted && gain && Math.abs(gain.gain.value - 1.75) < 0.05);
+        },
+        { label: "BoostViewer to restore 1.75x Web Audio boost when AudioContext resumes" },
+      );
+
+      // 2. Autoplay viewer joins via invite URL with zero prior user gesture under strict autoplay policy.
+      await autoplayViewer.goto(`${BASE_URL}/#${audioInvite}`);
+      await waitFor(autoplayViewer, inRoom, { label: "AutoplayViewer to auto-join via URL" });
+      await framesGrow(autoplayViewer, "AutoplayViewer receiving AudioHost");
+
+      await waitFor(
+        autoplayViewer,
+        () => {
+          const prompt = document.querySelector<HTMLElement>(".tile:not([data-peer='__self__']) .tile-unmute");
+          const muteBtn = document.querySelector<HTMLButtonElement>(".tile:not([data-peer='__self__']) .tile-mute");
+          const v = document.querySelector<HTMLVideoElement>(".tile:not([data-peer='__self__']) video");
+          return Boolean(
+            prompt &&
+              prompt.dataset["blocked"] === "false" &&
+              v?.muted &&
+              muteBtn?.getAttribute("aria-label")?.startsWith("Unmute "),
+          );
+        },
+        { label: "AutoplayViewer to show Click-to-unmute and Unmute button label" },
+      );
+
+      // Clicking the tile's .tile-mute button while autoplay-muted must unmute cleanly (not toggle user-muted).
+      await autoplayViewer.locator(".tile:not([data-peer='__self__']) .tile-mute").first().click({ force: true });
+      await waitFor(
+        autoplayViewer,
+        () => {
+          const prompt = document.querySelector(".tile:not([data-peer='__self__']) .tile-unmute");
+          const muteBtn = document.querySelector<HTMLButtonElement>(".tile:not([data-peer='__self__']) .tile-mute");
+          const v = document.querySelector<HTMLVideoElement>(".tile:not([data-peer='__self__']) video");
+          return Boolean(!prompt && v && !v.muted && !v.paused && muteBtn?.getAttribute("aria-label")?.startsWith("Mute "));
+        },
+        { label: "AutoplayViewer .tile-mute click to unmute stream and dismiss prompt" },
+      );
+
+      for (const [label, p] of [
+        ["AudioHost", sharerPage],
+        ["BoostViewer", boostViewer],
+        ["AutoplayViewer", autoplayViewer],
+      ] as const) {
+        assert.deepEqual(await p.evaluate(() => window.__csp), [], `${label} hit a CSP violation`);
+      }
+    } finally {
+      await sharerCtx.close();
+      await boostViewerCtx.close();
+      await autoplayViewerCtx.close();
+    }
+  });
+
   await it("raised no CSP or Trusted Types violation on any page", async () => {
     const pages: Array<[string, Page]> = [
       ["host", host],
