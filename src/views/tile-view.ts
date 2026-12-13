@@ -104,7 +104,11 @@ export class TileView {
     health.hidden = !this.ctrl.isStatsOpen(peerId);
     this.healthEls.set(peerId, health);
 
-    wrap.append(video, label, health);
+    const footer = document.createElement("div");
+    footer.className = "tile-footer";
+    footer.append(label, health);
+
+    wrap.append(video, footer);
     this.wireTileInteractions(peerId, wrap, video);
 
     this.videos.set(peerId, video);

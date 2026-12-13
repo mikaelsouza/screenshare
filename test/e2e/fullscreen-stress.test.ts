@@ -1174,6 +1174,41 @@ await describe("fullscreen & multi-stream stress tests in real Chrome", { concur
         });
         assert.deepEqual(overlapIssues, [], `tile control collisions at ${vp.width}x${vp.height}: ${overlapIssues.join("; ")}`);
       }
+
+      // Focus Mode + Stats HUD enabled on all 3 remote mixed-aspect tiles: .tile-health must never overlap .tile-label or spill outside .tile.
+      await viewer.setViewportSize({ width: 1280, height: 720 });
+      await viewer.evaluate(() => {
+        const panel = document.getElementById("chat-panel");
+        if (panel && !panel.hidden) document.getElementById("chat-btn")?.click();
+        for (const btn of document.querySelectorAll<HTMLButtonElement>(".tile .tile-stats")) btn.click();
+        const firstFocus = document.querySelector<HTMLButtonElement>(".tile .tile-focus");
+        firstFocus?.click();
+      });
+      await waitFor(
+        viewer,
+        () => {
+          const els = [...document.querySelectorAll<HTMLElement>('.tile:not([data-peer="__self"]) .tile-health')];
+          return els.length === 3 && els.every((el) => !el.hidden && (el.textContent ?? "").trim().length > 0);
+        },
+        { label: "all 3 remote tile stats HUDs populated", timeout: 15_000 },
+      );
+      const statsIssues = await viewer.evaluate(() => {
+        const bad: string[] = [];
+        for (const tile of document.querySelectorAll<HTMLElement>('.tile:not([hidden]):not([data-peer="__self"])')) {
+          const tr = tile.getBoundingClientRect();
+          const lbl = tile.querySelector<HTMLElement>(".tile-label")?.getBoundingClientRect();
+          const health = tile.querySelector<HTMLElement>(".tile-health")?.getBoundingClientRect();
+          if (!lbl || !health) continue;
+          if (health.left < tr.left - 1 || health.right > tr.right + 1 || health.bottom > tr.bottom + 1) {
+            bad.push(`${tile.dataset["peer"]} health overflowed tile`);
+          }
+          if (lbl.left < health.right - 1 && health.left < lbl.right - 1 && lbl.top < health.bottom - 1 && health.top < lbl.bottom - 1) {
+            bad.push(`${tile.dataset["peer"]} health overlapped label`);
+          }
+        }
+        return bad;
+      });
+      assert.deepEqual(statsIssues, [], `stats HUD collisions in Focus Mode: ${statsIssues.join("; ")}`);
     } finally {
       await cleanupRoomState();
     }

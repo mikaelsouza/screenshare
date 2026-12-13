@@ -922,12 +922,22 @@ footer.app-bar {
   object-fit: contain;
   display: block;
 }
-.tile-label {
+.tile-footer {
   position: absolute;
   z-index: 3;
   left: 8px;
+  right: 8px;
   bottom: 8px;
-  max-width: calc(100% - 16px);
+  display: flex;
+  flex-wrap: wrap-reverse;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px 8px;
+  pointer-events: none;
+}
+.tile-label {
+  max-width: 100%;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -938,16 +948,21 @@ footer.app-bar {
   color: var(--text-primary);
 }
 .tile-health {
-  position: absolute;
-  z-index: 3;
-  right: 8px;
-  bottom: 8px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-left: auto;
   padding: 3px 8px;
   border-radius: 4px;
   background: rgba(9, 9, 11, 0.75);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
+}
+.tile-health:empty {
+  display: none;
 }
 .tile-unmute {
   position: absolute;
