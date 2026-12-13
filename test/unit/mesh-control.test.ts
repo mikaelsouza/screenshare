@@ -488,6 +488,24 @@ describe("mesh-control", () => {
       });
       await vi.advanceTimersByTimeAsync(10_000);
       expect(onViewerFailed).toHaveBeenCalledTimes(2);
+
+      // resetViewerRecovery(false) explicitly clears allowViewerStall and cancels active viewer-failed timer
+      dog.resetViewerRecovery(true);
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "failed", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(1_500);
+      dog.resetViewerRecovery(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onViewerFailed).toHaveBeenCalledTimes(2);
+      // With allowViewerStall cleared to false, connecting does not arm viewer-stall
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "connecting", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerFailed).toHaveBeenCalledTimes(2);
       dog.close();
     } finally {
       vi.useRealTimers();

@@ -1689,7 +1689,7 @@ describe("SignalingClient mutation & edge-case coverage", () => {
     expect(FakeWebSocket.instances).toHaveLength(9);
     expect(onDispose).toHaveBeenCalledTimes(2);
 
-    // 6. Fatal session-replaced error during freshJoin is NOT swallowed by fallback
+    // 6. Re-entrant connect() inside onStatus("closed") during fallback prevents duplicate fallback socket
     c.connect();
     const ws10 = FakeWebSocket.instances[9]!;
     ws10.open();
@@ -1698,11 +1698,63 @@ describe("SignalingClient mutation & edge-case coverage", () => {
     expect(c.reconnectFresh()).toBe(true);
     const ws11 = FakeWebSocket.instances[10]!;
     ws11.open();
-    ws11.onmessage?.({ data: JSON.stringify({ t: "error", code: "session-replaced", message: "Replaced" }) });
+    h.onStatus.mockImplementationOnce((s) => {
+      if (s === "closed") c.connect();
+    });
+    ws11.onmessage?.({ data: JSON.stringify({ t: "error", code: "bad-password", message: "expired" }) });
+    // Exactly 1 replacement socket opened by c.connect(), NOT a second one from fallbackFromFreshJoin
+    expect(FakeWebSocket.instances).toHaveLength(12);
+    const ws12 = FakeWebSocket.instances[11]!;
+    ws12.open();
+    ws12.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p5", peers: [], rejoinToken: "rtok-7" }) });
+
+    // 7. Fatal session-replaced and kicked errors during freshJoin are NOT swallowed by fallback
+    tokens = { password: "PASS", hostToken: "HOST", rejoinToken: "rtok-7" };
+    expect(c.reconnectFresh()).toBe(true);
+    const ws13 = FakeWebSocket.instances[12]!;
+    ws13.open();
+    ws13.onmessage?.({ data: JSON.stringify({ t: "error", code: "kicked", message: "Removed" }) });
     expect(c.isFatal).toBe(true);
-    expect(h.onError).toHaveBeenCalledWith("session-replaced", "Replaced");
-    expect(FakeWebSocket.instances).toHaveLength(11);
+    expect(h.onError).toHaveBeenCalledWith("kicked", "Removed");
+    expect(FakeWebSocket.instances).toHaveLength(13);
     expect(c.reconnectFresh()).toBe(false);
+
+    const hSr = handlers();
+    const cSr = new SignalingClient("ABCDEFGH", "dana", hSr, () => ({ password: "PASS", rejoinToken: "rtok-sr" }));
+    cSr.connect();
+    const wsSr1 = FakeWebSocket.instances.at(-1)!;
+    wsSr1.open();
+    wsSr1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "psr1", peers: [] }) });
+    expect(cSr.reconnectFresh()).toBe(true);
+    const wsSr2 = FakeWebSocket.instances.at(-1)!;
+    wsSr2.open();
+    wsSr2.onmessage?.({ data: JSON.stringify({ t: "error", code: "session-replaced", message: "Replaced" }) });
+    expect(cSr.isFatal).toBe(true);
+    expect(hSr.onError).toHaveBeenCalledWith("session-replaced", "Replaced");
+    expect(cSr.reconnectFresh()).toBe(false);
+
+    // 8. Verify close() clears isReady and suppresses post-close send/queueing (kills close() flag mutants)
+    const hClosed = handlers();
+    const cClosed = new SignalingClient("ABCDEFGH", "bob", hClosed, () => ({ rejoinToken: "rtok-c" }));
+    cClosed.connect();
+    const wc1 = FakeWebSocket.instances.at(-1)!;
+    wc1.open();
+    wc1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "pc1", peers: [] }) });
+    expect(cClosed.isReady).toBe(true);
+    cClosed.close();
+    expect(cClosed.isReady).toBe(false);
+    cClosed.send({ t: "state", sharing: true });
+    cClosed.connect();
+    const wc2 = FakeWebSocket.instances.at(-1)!;
+    wc2.open();
+    // Fresh join after close() must NOT carry resume or sharing:true from post-close send()
+    expect(JSON.parse(wc2.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "bob",
+      rejoinToken: "rtok-c",
+    });
+    cClosed.close();
   });
 });
 

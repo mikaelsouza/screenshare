@@ -139,13 +139,11 @@ export class Mesh {
   }
 
   private armMissingViewerTimer(peerId: PeerId, delayMs: number): void {
-    if (this.closed || this.capture !== null || !this.cb.onViewerLinkFailed || this.missingViewerTimers.has(peerId)) return;
-    if (!this.members.get(peerId)?.sharing || this.links.has(peerId)) return;
+    if (this.closed || !this.cb.onViewerLinkFailed || this.missingViewerTimers.has(peerId)) return;
+    if (!this.members.get(peerId)?.sharing) return;
     this.missingViewerTimers.set(peerId, setTimeout(() => {
       this.missingViewerTimers.delete(peerId);
-      if (!this.closed && this.capture === null && !this.links.has(peerId) && this.members.get(peerId)?.sharing) {
-        this.cb.onViewerLinkFailed?.(peerId);
-      }
+      this.cb.onViewerLinkFailed?.(peerId);
     }, delayMs));
   }
 
@@ -251,8 +249,7 @@ export class Mesh {
   }
 
   private handleViewerLinkFailed(peerId: PeerId, link: PeerLink): void {
-    if (this.closed || this.capture !== null || this.links.get(peerId) !== link) return;
-    if (!this.members.get(peerId)?.sharing || link.connectionState === "connected") return;
+    if (this.links.get(peerId) !== link || this.capture !== null) return;
     this.cb.onViewerLinkFailed?.(peerId);
   }
 

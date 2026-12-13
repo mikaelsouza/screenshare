@@ -4496,7 +4496,30 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       await vi.advanceTimersByTimeAsync(5_500);
       expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-b");
 
+      // 9. Disconnected viewer with stale have-local-offer rolls back on reconcileAfterResume;
+      //    reconcileAfterResume does not duplicate an already-armed missing-viewer timer or arm for non-sharing peers
+      onViewerLinkFailed.mockClear();
+      mesh.addMember("idle-peer", false);
+      await mesh.handleSignal("sharer-a", { k: "offer", sdp: sdpWithSid("sid-a-hlo", 3, true) });
+      const pcHlo = mesh.getConnection("sharer-a") as unknown as FakeRTCPeerConnection;
+      pcHlo.connectionState = "disconnected";
+      pcHlo.signalingState = "have-local-offer";
+      mesh.reconcileAfterResume();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pcHlo.signalingState).toBe("stable");
+      // sharer-b already has a timer armed from step 8; calling reconcileAfterResume at +3s must not reset or double-fire it
+      mesh.addMember("sharer-c", true);
+      await vi.advanceTimersByTimeAsync(3_000);
+      mesh.reconcileAfterResume();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-c");
+      expect(onViewerLinkFailed).not.toHaveBeenCalledWith("idle-peer");
+
       mesh.close();
+      expect(vi.getTimerCount()).toBe(0);
+      // Post-close addMember/reconcile must never arm new timers
+      mesh.addMember("post-close-sharer", true);
+      mesh.reconcileAfterResume();
       expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();

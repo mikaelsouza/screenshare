@@ -196,7 +196,7 @@ export class SignalingClient {
    * making stale-tab host takeover impossible.
    */
   reconnectFresh(): boolean {
-    if (!this.isReady || this.closedByUs || this.fatal) return false;
+    if (!this.isReady) return false;
     const { rejoinToken } = this.tokens?.() ?? {};
     if (!(this.pendingRejoinToken ?? rejoinToken)) return false;
     this.openSocket(true);
