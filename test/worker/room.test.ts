@@ -3855,5 +3855,84 @@ describe("Worker and RoomDO uncovered branch coverage", () => {
     observer.close();
     multi.close();
   });
+
+  it("preserves active creator and promoted host authority across server-side disconnect on rejoinToken-only joins while blocking displaced former hosts", async () => {
+    const stub = env.ROOMS.get(env.ROOMS.idFromName(CODE));
+
+    // 1. Creator host locks room, disconnects server-side, and returns with rejoinToken-only join (no hostToken/resume)
+    const creator1 = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.161" });
+    const wCreator1 = await creator1.join("creator", { hostToken: HOST_TOKEN });
+    expect(wCreator1.host).toBe(true);
+    creator1.send({ t: "lock", locked: true });
+    await creator1.nextOf("room-state");
+
+    const guest = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.162" });
+    const creatorUnlock = creator1;
+    creatorUnlock.send({ t: "lock", locked: false });
+    await creatorUnlock.nextOf("room-state");
+    const wGuest = await guest.join("guest");
+    await creator1.nextOf("peer-joined");
+    creator1.send({ t: "lock", locked: true });
+    await creator1.nextOf("room-state");
+    await guest.nextOf("room-state");
+
+    // Simulate creator's socket closing server-side before reconnectFresh arrives
+    creator1.close();
+    await guest.nextOf("peer-left");
+
+    const creator2 = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.161" });
+    creator2.send({ t: "join", room: CODE, displayName: "creator", rejoinToken: wCreator1.rejoinToken });
+    const wCreator2 = await creator2.nextOf("welcome");
+    expect(wCreator2.host).toBe(true);
+    expect(wCreator2.locked).toBe(true);
+    expect(wCreator2.password).toBe(PASSWORD);
+    expect(wCreator2.selfId).not.toBe(wCreator1.selfId);
+    const peerJoinedForGuest = await guest.nextOf("peer-joined");
+    expect(peerJoinedForGuest.peer.host).toBe(true);
+    expect(peerJoinedForGuest.replaces).toBe(wCreator1.selfId);
+    expect(await runInDurableObject(stub, (_i, s) => s.storage.get("hostGoneAt"))).toBeUndefined();
+    expect(await runInDurableObject(stub, (_i, s) => s.storage.get("activeHostId"))).toBe(wCreator2.selfId);
+
+    // 2. Guest becomes promoted host after creator leaves for >5m, then disconnects and returns via rejoinToken-only join
+    creator2.close();
+    await guest.nextOf("peer-left");
+    await runInDurableObject(stub, async (_i, s) => {
+      await s.storage.put("hostGoneAt", Date.now() - 6 * 60 * 1000);
+    });
+    await runDurableObjectAlarm(stub);
+    const promoted = await guest.nextOf("host-promoted");
+    expect(promoted.hostId).toBe(wGuest.selfId);
+    expect(typeof promoted.hostToken).toBe("string");
+
+    // Promoted guest disconnects server-side while another peer keeps room occupied, then returns with rejoinToken-only join
+    guest.send({ t: "lock", locked: false });
+    await guest.nextOf("room-state");
+    const watcher = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.163" });
+    await watcher.join("watcher");
+    await guest.nextOf("peer-joined");
+    guest.send({ t: "lock", locked: true });
+    await guest.nextOf("room-state");
+    await watcher.nextOf("room-state");
+
+    guest.close();
+    await watcher.nextOf("peer-left");
+    const guest2 = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.162" });
+    guest2.send({ t: "join", room: CODE, displayName: "guest", rejoinToken: wGuest.rejoinToken });
+    const wGuest2 = await guest2.nextOf("welcome");
+    expect(wGuest2.host).toBe(true);
+    expect(wGuest2.password).toBe(PASSWORD);
+    expect(await runInDurableObject(stub, (_i, s) => s.storage.get("activeHostId"))).toBe(wGuest2.selfId);
+
+    // 3. Displaced creator returning with its old rejoinToken (after guest was promoted) gets host: false
+    const displaced = await Client.connect(CODE, { "CF-Connecting-IP": "198.51.100.161" });
+    displaced.send({ t: "join", room: CODE, displayName: "creator", rejoinToken: wCreator2.rejoinToken });
+    const wDisplaced = await displaced.nextOf("welcome");
+    expect(wDisplaced.host).toBe(false);
+    expect(wDisplaced.password).toBeUndefined();
+
+    displaced.close();
+    guest2.close();
+    watcher.close();
+  });
 });
 

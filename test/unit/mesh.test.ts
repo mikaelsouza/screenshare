@@ -3908,6 +3908,11 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       viewerCarolPc.connectionState = "disconnected";
       const countBeforeViewerReconn = FakeRTCPeerConnection.instances.length;
       mesh.reconnectPeerIfUnhealthy("carol");
+      expect(viewerCarolPc.closed).toBe(false);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(countBeforeViewerReconn);
+
+      viewerCarolPc.connectionState = "closed";
+      mesh.reconnectPeerIfUnhealthy("carol");
       expect(viewerCarolPc.closed).toBe(true);
       expect(FakeRTCPeerConnection.instances).toHaveLength(countBeforeViewerReconn);
 
@@ -4349,6 +4354,176 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
     }
 
     mesh.close();
+  });
+
+  it("preserves usable viewer links across resume/reconnect, arms bounded missing-viewer timers across transitions, and reports sharing connectivity accurately", async () => {
+    vi.useFakeTimers();
+    try {
+      const signals: Array<{ to: string; data: SignalData }> = [];
+      const onViewerLinkFailed = vi.fn();
+      const onRemoteStreamGone = vi.fn();
+      const cb = { ...makeCb(), onRemoteStreamGone, onViewerLinkFailed };
+      const mesh = new Mesh("viewer", opts, (to, data) => signals.push({ to, data }), cb);
+
+      // 1. addMember(sharing=true) arms 5.5s missing-viewer timer; incoming offer cancels it cleanly
+      mesh.addMember("sharer-a", true);
+      expect(mesh.allSharingPeersConnected()).toBe(false);
+      expect(mesh.hasUnhealthyViewerLink()).toBe(true);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+
+      await mesh.handleSignal("sharer-a", { k: "offer", sdp: sdpWithSid("sid-a1", 3, true) });
+      const pcA = FakeRTCPeerConnection.instances.at(-1)!;
+      pcA.connectionState = "connected";
+      pcA.onconnectionstatechange?.();
+      expect(mesh.allSharingPeersConnected()).toBe(true);
+      expect(mesh.hasUnhealthyViewerLink()).toBe(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+
+      // 2. Half-open resume while viewer PC is disconnected keeps link open without retiring sharer SID,
+      //    answers same-SID restartIce() offer (including 5-m-line mutual SDP), and resets stall timer on incoming offer
+      pcA.connectionState = "disconnected";
+      pcA.onconnectionstatechange?.();
+      mesh.reconcileAfterResume();
+      expect(mesh.getConnection("sharer-a")).toBe(pcA);
+      expect(onRemoteStreamGone).not.toHaveBeenCalled();
+
+      // Incoming 5-m-line restartIce() offer with same live SID is accepted and restarts stall window (preserving allowViewerStall)
+      signals.length = 0;
+      await vi.advanceTimersByTimeAsync(3_000);
+      await mesh.handleSignal("sharer-a", { k: "offer", sdp: sdpWithSid("sid-a1", 5, true) });
+      expect(signals.some((s) => s.to === "sharer-a" && s.data.k === "answer")).toBe(true);
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+
+      // If post-resume restartIce() stalls in connecting for 5.5s, onViewerLinkFailed fires
+      pcA.connectionState = "connecting";
+      pcA.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(5_499);
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-a");
+
+      // Reconnecting back to connected clears viewer-failed/stall state
+      pcA.connectionState = "connected";
+      pcA.onconnectionstatechange?.();
+
+      // 3. Asymmetric viewer ICE failure fires onViewerLinkFailed at 2.5s (without ever sending a viewer offer)
+      onViewerLinkFailed.mockClear();
+      signals.length = 0;
+      pcA.connectionState = "failed";
+      pcA.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-a");
+      expect(signals.some((s) => s.data.k === "offer")).toBe(false);
+
+      // 4. Dead ("closed") viewer link on reconcileAfterResume closes without retiring SID and fires at 2.5s
+      onViewerLinkFailed.mockClear();
+      pcA.connectionState = "closed";
+      mesh.reconcileAfterResume();
+      expect(mesh.getConnection("sharer-a")).toBeUndefined();
+      expect(onRemoteStreamGone).toHaveBeenCalledWith("sharer-a");
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-a");
+
+      // Live SID "sid-a1" was NOT retired so a fresh offer with sid-a1 still succeeds
+      await mesh.handleSignal("sharer-a", { k: "offer", sdp: sdpWithSid("sid-a1", 3, true) });
+      expect(mesh.getConnection("sharer-a")).toBeDefined();
+
+      // 5. handleRemoteClosed on a viewer arms 5.5s missing-viewer timer; reconnectPeerIfUnhealthy on missing link also arms it
+      onViewerLinkFailed.mockClear();
+      const pcA2 = FakeRTCPeerConnection.instances.at(-1)!;
+      const dcA2 = new FakeDataChannel("control");
+      pcA2.ondatachannel?.({ channel: dcA2 });
+      dcA2.onclose?.();
+      expect(mesh.getConnection("sharer-a")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-a");
+
+      onViewerLinkFailed.mockClear();
+      mesh.reconnectPeerIfUnhealthy("sharer-a");
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-a");
+
+      // 6. setMemberSharing(false -> true) arms missing-viewer timer when no link exists; stopping sharing cancels it
+      onViewerLinkFailed.mockClear();
+      mesh.addMember("sharer-b", false);
+      mesh.setMemberSharing("sharer-b", true);
+      await vi.advanceTimersByTimeAsync(2_000);
+      mesh.setMemberSharing("sharer-b", false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+
+      mesh.setMemberSharing("sharer-b", true);
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-b");
+
+      // 7. replaceLinkForOffer failed setRemoteDescription (OperationError) closes !hasRemoteDescription link and re-arms timer
+      onViewerLinkFailed.mockClear();
+      const OrigPc = FakeRTCPeerConnection;
+      class FailOncePc extends OrigPc {
+        static failNext = true;
+        override async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+          if (FailOncePc.failNext) {
+            FailOncePc.failNext = false;
+            throw new DOMException("bad op", "OperationError");
+          }
+          await super.setRemoteDescription(desc);
+        }
+      }
+      vi.stubGlobal("RTCPeerConnection", FailOncePc);
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      await mesh.handleSignal("sharer-b", { k: "offer", sdp: sdpWithSid("sid-b-fail", 3, true) });
+      errSpy.mockRestore();
+      vi.stubGlobal("RTCPeerConnection", OrigPc);
+      expect(mesh.getConnection("sharer-b")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-b");
+
+      // 8. setCapture(null) during mutual share with peer in replaceState backoff arms missing-viewer timer
+      onViewerLinkFailed.mockClear();
+      await mesh.setCapture(makeCapture());
+      expect(mesh.hasUnhealthyViewerLink()).toBe(false);
+      // Force sharer-b link into replacement backoff by removing link via 2 consecutive remote closes
+      const pcB1 = mesh.getConnection("sharer-b") as unknown as FakeRTCPeerConnection;
+      pcB1.dataChannels[0]?.onclose?.();
+      const pcB2 = mesh.getConnection("sharer-b") as unknown as FakeRTCPeerConnection;
+      pcB2.dataChannels[0]?.onclose?.();
+      expect(mesh.getConnection("sharer-b")).toBeUndefined();
+      await mesh.setCapture(null);
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-b");
+
+      // 9. Disconnected viewer with stale have-local-offer rolls back on reconcileAfterResume;
+      //    reconcileAfterResume does not duplicate an already-armed missing-viewer timer or arm for non-sharing peers
+      onViewerLinkFailed.mockClear();
+      mesh.addMember("idle-peer", false);
+      await mesh.handleSignal("sharer-a", { k: "offer", sdp: sdpWithSid("sid-a-hlo", 3, true) });
+      const pcHlo = mesh.getConnection("sharer-a") as unknown as FakeRTCPeerConnection;
+      pcHlo.connectionState = "disconnected";
+      pcHlo.signalingState = "have-local-offer";
+      mesh.reconcileAfterResume();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pcHlo.signalingState).toBe("stable");
+      // sharer-b already has a timer armed from step 8; calling reconcileAfterResume at +3s must not reset or double-fire it
+      mesh.addMember("sharer-c", true);
+      await vi.advanceTimersByTimeAsync(3_000);
+      mesh.reconcileAfterResume();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer-c");
+      expect(onViewerLinkFailed).not.toHaveBeenCalledWith("idle-peer");
+
+      mesh.close();
+      expect(vi.getTimerCount()).toBe(0);
+      // Post-close addMember/reconcile must never arm new timers
+      mesh.addMember("post-close-sharer", true);
+      mesh.reconcileAfterResume();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

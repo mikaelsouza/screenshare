@@ -12,8 +12,8 @@
 import type { PeerId, SignalData } from "@shared/protocol";
 import type { CaptureResult, QualityPreset } from "./capture";
 import {
-  type MeshCallbacks, type MeshOptions, parseControlMessage, parseSdpSessionId,
-  sdpHasDataChannel, sdpMediaLineCount,
+  type MeshCallbacks, type MeshOptions, VIEWER_FAILED_RECOVERY_MS, VIEWER_STALL_RECOVERY_MS,
+  parseControlMessage, parseSdpSessionId, sdpHasDataChannel, sdpMediaLineCount,
 } from "./mesh-control";
 import { PeerLink } from "./peer-link";
 import type { CodecName, DegradationMode } from "./quality";
@@ -50,6 +50,7 @@ export class Mesh {
   private readonly members = new Map<PeerId, { sharing: boolean }>();
   private readonly retiredRemoteSids = new Map<PeerId, string[]>();
   private readonly replaceState = new Map<PeerId, ReplaceTracker>();
+  private readonly missingViewerTimers = new Map<PeerId, ReturnType<typeof setTimeout>>();
   private readonly peerSignalQueues = new Map<PeerId, Promise<void>>();
   private readonly selfId: PeerId;
   private readonly opts: MeshOptions;
@@ -99,6 +100,7 @@ export class Mesh {
         isRemoteSharing: () => this.members.get(peerId)?.sharing === true,
         onRemoteClosed: () => this.handleRemoteClosed(peerId, link),
         onStalled: () => this.handleLinkStalled(peerId, link),
+        onViewerFailed: () => this.handleViewerLinkFailed(peerId, link),
       },
     );
     return link;
@@ -115,12 +117,34 @@ export class Mesh {
    */
   addPeer(peerId: PeerId, answering = false): void {
     if (peerId === this.selfId || this.links.has(peerId)) return;
+    this.clearMissingViewerTimer(peerId);
     const link = this.createLink(peerId, answering);
     this.links.set(peerId, link);
     if (this.capture) {
       this.attachCaptureBackground(peerId, link, this.capture);
       this.syncSendingBudgets(peerId);
     }
+  }
+
+  private clearMissingViewerTimer(peerId: PeerId): void {
+    const timer = this.missingViewerTimers.get(peerId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.missingViewerTimers.delete(peerId);
+  }
+
+  private clearAllMissingViewerTimers(): void {
+    for (const timer of this.missingViewerTimers.values()) clearTimeout(timer);
+    this.missingViewerTimers.clear();
+  }
+
+  private armMissingViewerTimer(peerId: PeerId, delayMs: number): void {
+    if (this.closed || !this.cb.onViewerLinkFailed || this.missingViewerTimers.has(peerId)) return;
+    if (!this.members.get(peerId)?.sharing) return;
+    this.missingViewerTimers.set(peerId, setTimeout(() => {
+      this.missingViewerTimers.delete(peerId);
+      this.cb.onViewerLinkFailed?.(peerId);
+    }, delayMs));
   }
 
   private retireRemoteSid(peerId: PeerId, sid: string | null): void {
@@ -213,11 +237,9 @@ export class Mesh {
     if (this.links.get(peerId) !== link) return;
     this.closeAndRetireLink(peerId, link);
     if (!this.members.has(peerId)) return;
-    if (this.capture !== null) {
-      this.scheduleLinkReplacement(peerId);
-      return;
-    }
+    if (this.capture !== null) { this.scheduleLinkReplacement(peerId); return; }
     this.cb.onRemoteStreamGone(peerId);
+    if (this.members.get(peerId)?.sharing) this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
   }
 
   private handleLinkStalled(peerId: PeerId, link: PeerLink): void {
@@ -226,23 +248,34 @@ export class Mesh {
     this.scheduleLinkReplacement(peerId);
   }
 
+  private handleViewerLinkFailed(peerId: PeerId, link: PeerLink): void {
+    if (this.links.get(peerId) !== link || this.capture !== null) return;
+    this.cb.onViewerLinkFailed?.(peerId);
+  }
+
   private async replaceLinkForOffer(peerId: PeerId, sdp: string): Promise<void> {
     const seqBefore = this.captureSeq;
     const incomingSid = parseSdpSessionId(sdp);
     const existing = this.links.get(peerId);
     if (existing) this.closeAndRetireLink(peerId, existing, incomingSid);
     this.clearReplaceTimer(peerId);
+    this.clearMissingViewerTimer(peerId);
     const replacement = this.createLink(peerId, true);
     this.links.set(peerId, replacement);
     await replacement.handleSignal({ k: "offer", sdp });
-    if (this.links.get(peerId) !== replacement || this.capture === null) return;
+    if (this.links.get(peerId) !== replacement) return;
+    if (this.capture === null) {
+      if (!replacement.hasRemoteDescription) {
+        this.closeAndRetireLink(peerId, replacement, incomingSid);
+        this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
+      }
+      return;
+    }
     const needControl = !sdpHasDataChannel(sdp) && this.selfId >= peerId;
     if (this.captureSeq === seqBefore) {
       this.attachCaptureBackground(peerId, replacement, this.capture, needControl);
       this.syncSendingBudgets(peerId);
-    } else if (needControl) {
-      replacement.ensureControlChannel();
-    }
+    } else if (needControl) replacement.ensureControlChannel();
   }
 
   private async handleIncompatibleOffer(peerId: PeerId, link: PeerLink, sdp: string): Promise<void> {
@@ -260,6 +293,7 @@ export class Mesh {
 
   removePeer(peerId: PeerId): void {
     this.resetReplaceState(peerId);
+    this.clearMissingViewerTimer(peerId);
     const link = this.links.get(peerId);
     if (!link) return;
     this.closeAndRetireLink(peerId, link);
@@ -292,6 +326,7 @@ export class Mesh {
     if (peerId === this.selfId) return;
     this.members.set(peerId, { sharing });
     if (this.capture) this.addPeer(peerId);
+    else if (sharing && !this.links.has(peerId)) this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
   }
 
   removeMember(peerId: PeerId): void {
@@ -313,7 +348,9 @@ export class Mesh {
     } else if (!wasSharing && sharing) {
       // If the link stayed open while they stopped and resumed via replaceTrack,
       // ontrack will not fire again — re-emit the retained stream so the UI remounts the tile.
-      this.links.get(peerId)?.reemitRemoteStream();
+      const link = this.links.get(peerId);
+      if (link) link.reemitRemoteStream();
+      else if (this.capture === null) this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
     } else if (!sharing && this.capture !== null) {
       // If we recreated a link before peer-state(false) arrived, the polite side
       // deferred control channel creation to them — open it now if SDP has no control section.
@@ -411,45 +448,79 @@ export class Mesh {
     });
   }
 
-  /**
-   * Reconcile links after an in-place WebSocket resume (`resume: true`, same selfId).
-   * Healthy connected links continue uninterrupted; dead or torn-down links are
-   * dropped and re-offered if we are actively sharing.
-   */
-  reconcileAfterResume(): void {
-    for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
-    for (const [id, link] of [...this.links.entries()]) {
-      if (!this.wantsLink(id)) {
-        this.removePeer(id);
-      } else if (link.connectionState !== "connected") {
-        this.closeAndRetireLink(id, link);
-        this.cb.onRemoteStreamGone(id);
-      } else if (link.signalingState === "have-local-offer") {
-        link.retryUnansweredOffer();
-      }
-    }
+  private reconcileUnhealthyLink(id: PeerId, link: PeerLink, allowViewerStall: boolean): boolean {
     if (this.capture !== null) {
-      for (const id of this.members.keys()) {
-        if (!this.links.has(id)) this.addPeer(id);
-      }
+      this.closeAndRetireLink(id, link);
+      this.cb.onRemoteStreamGone(id);
+      return false;
+    }
+    // Keep usable viewer links open (without retiring the sharer's live SDP session ID)
+    // so both 3-m-line and 5-m-line restartIce() offers and answer SID matching succeed.
+    if (link.connectionState === "closed" || !link.hasRemoteDescription) {
+      this.closeAndRetireLink(id, link, link.getRemoteSessionId());
+      this.cb.onRemoteStreamGone(id);
+      return true;
+    }
+    if (link.signalingState === "have-local-offer") link.retryUnansweredOffer();
+    link.rearmWatchdog(allowViewerStall);
+    return false;
+  }
+
+  private reconcileExistingLinks(): void {
+    for (const [id, link] of [...this.links.entries()]) {
+      if (!this.wantsLink(id)) this.removePeer(id);
+      else if (link.connectionState !== "connected") {
+        if (this.reconcileUnhealthyLink(id, link, true)) this.armMissingViewerTimer(id, VIEWER_FAILED_RECOVERY_MS);
+      } else if (link.signalingState === "have-local-offer") link.retryUnansweredOffer();
     }
   }
 
   /**
-   * Drop an unhealthy link when a known peer resumes in place (`replaces === peer.id`),
-   * and re-offer immediately if we are actively sharing.
+   * Reconcile links after an in-place WebSocket resume (`resume: true`, same selfId).
+   * Healthy connected links continue uninterrupted; unhealthy sharer links are
+   * replaced and unhealthy/missing viewer links stay open or arm bounded recovery timers.
+   */
+  reconcileAfterResume(): void {
+    for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
+    this.reconcileExistingLinks();
+    if (this.capture !== null) {
+      for (const id of this.members.keys()) if (!this.links.has(id)) this.addPeer(id);
+      return;
+    }
+    for (const [id, m] of this.members) {
+      if (m.sharing && !this.links.has(id)) this.armMissingViewerTimer(id, VIEWER_STALL_RECOVERY_MS);
+    }
+  }
+
+  /**
+   * Reconcile an unhealthy or missing link when a known peer resumes in place (`replaces === peer.id`).
+   * Sharers replace unhealthy links immediately; viewers keep usable links open so live
+   * sharer offers/restarts succeed, or arm bounded recovery if the link is dead or missing.
    */
   reconnectPeerIfUnhealthy(peerId: PeerId): void {
     if (!this.members.has(peerId)) return;
     this.resetReplaceState(peerId);
     const link = this.links.get(peerId);
     if (link && link.connectionState !== "connected") {
-      this.closeAndRetireLink(peerId, link);
-      this.cb.onRemoteStreamGone(peerId);
-    } else if (link?.signalingState === "have-local-offer") {
-      link.retryUnansweredOffer();
+      if (this.reconcileUnhealthyLink(peerId, link, true)) this.armMissingViewerTimer(peerId, VIEWER_FAILED_RECOVERY_MS);
+    } else if (link?.signalingState === "have-local-offer") link.retryUnansweredOffer();
+    if (!this.links.has(peerId)) {
+      if (this.capture !== null) this.addPeer(peerId);
+      else if (this.members.get(peerId)?.sharing) this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
     }
-    if (!this.links.has(peerId) && this.capture !== null) this.addPeer(peerId);
+  }
+
+  /** True when every currently sharing remote member has a connected link. */
+  allSharingPeersConnected(): boolean {
+    for (const [id, m] of this.members) {
+      if (m.sharing && this.links.get(id)?.connectionState !== "connected") return false;
+    }
+    return true;
+  }
+
+  /** True when viewing (not sharing) and at least one sharing peer lacks a connected link. */
+  hasUnhealthyViewerLink(): boolean {
+    return this.capture === null && !this.allSharingPeersConnected();
   }
 
   /**
@@ -462,6 +533,7 @@ export class Mesh {
     this.captureSeq++;
     for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
     if (capture) {
+      this.clearAllMissingViewerTimers();
       // Create missing links before storing this.capture so addPeer does not fire
       // an un-awaited attachCapture; then attach (and await) every link once.
       this.capture = null;
@@ -470,7 +542,10 @@ export class Mesh {
       await Promise.all([...this.links.values()].map((l) => l.attachCapture(capture)));
     } else {
       this.capture = null;
-      for (const [id, m] of this.members) if (!m.sharing) this.removePeer(id);
+      for (const [id, m] of this.members) {
+        if (!m.sharing) this.removePeer(id);
+        else if (!this.links.has(id)) this.armMissingViewerTimer(id, VIEWER_STALL_RECOVERY_MS);
+      }
       await Promise.all([...this.links.values()].map((l) => l.detachCapture()));
     }
   }
@@ -556,6 +631,7 @@ export class Mesh {
 
   close(): void {
     this.closed = true;
+    this.clearAllMissingViewerTimers();
     for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
     this.retiredRemoteSids.clear();
     this.peerSignalQueues.clear();

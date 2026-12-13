@@ -725,6 +725,7 @@ describe("room-wiring recent rooms integration", () => {
       setMemberSharing: vi.fn((id: string, sharing: boolean) => callOrder.push(`setMemberSharing:${id}:${String(sharing)}`)),
       reconcileAfterResume: vi.fn(() => callOrder.push("reconcileAfterResume")),
       reconnectPeerIfUnhealthy: vi.fn((id: string) => callOrder.push(`reconnectPeerIfUnhealthy:${id}`)),
+      allSharingPeersConnected: vi.fn(() => true),
       close: vi.fn(),
     };
 
@@ -813,6 +814,194 @@ describe("room-wiring recent rooms integration", () => {
     activeMesh.reconnectPeerIfUnhealthy.mockClear();
     handlers.onPeerJoined({ id: "peer-b", name: "Bob", sharing: true }, undefined);
     expect(activeMesh.reconnectPeerIfUnhealthy).not.toHaveBeenCalled();
+  });
+
+  it("handles viewer recovery cooldown retries, multi-sharer budget resets, preserveSessionUi pruning, clock skew, and onDispose cleanup", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-01T12:00:00Z"));
+    class MinimalPc {
+      static instances: MinimalPc[] = [];
+      connectionState: RTCPeerConnectionState = "new";
+      signalingState: RTCSignalingState = "stable";
+      localDescription: RTCSessionDescriptionInit | null = null;
+      remoteDescription: RTCSessionDescriptionInit | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      onicecandidate: ((ev: { candidate: RTCIceCandidate | null }) => void) | null = null;
+      ontrack: ((ev: RTCTrackEvent) => void) | null = null;
+      ondatachannel: ((ev: RTCDataChannelEvent) => void) | null = null;
+      onnegotiationneeded: (() => void) | null = null;
+      constructor() { MinimalPc.instances.push(this); }
+      async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+        this.remoteDescription = desc;
+        if (desc.type === "offer") this.signalingState = "have-remote-offer";
+      }
+      async createAnswer(): Promise<RTCSessionDescriptionInit> { return { type: "answer", sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n" }; }
+      async setLocalDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+        this.localDescription = desc;
+        if (desc.type === "answer") this.signalingState = "stable";
+      }
+      async addIceCandidate(): Promise<void> {}
+      close(): void { this.connectionState = "closed"; this.signalingState = "closed"; }
+    }
+    vi.stubGlobal("RTCPeerConnection", MinimalPc);
+    try {
+      const h = makeWiringHarness({ code: "RCVR2345" });
+      let currentMesh: ReturnType<RoomWiringContext["state"]["getMesh"]> = null;
+      const tileCtrl = new TileController();
+      const popovers = new PopoverToastController({ onJoinChipChange: vi.fn() });
+      const onFreshWelcomeChat = vi.fn();
+      let allowReconnectFresh = true;
+      const reconnectFresh = vi.fn(() => allowReconnectFresh);
+      const clientStub = {
+        isReady: true,
+        isFatal: false,
+        syncSharing: vi.fn(),
+        sendLiveSignal: vi.fn(),
+        reconnectFresh,
+      };
+      const ctx: RoomWiringContext = {
+        controllers: {
+          session: h.session,
+          recentRooms: h.recentRooms,
+          invite: new InviteController({ onChange: vi.fn() }),
+          tileCtrl,
+          popovers,
+        },
+        views: {
+          ui: { roomInput: { value: "" }, nameInput: { value: "Viewer" }, roomNameInput: { value: "Viewer" } } as unknown as UiElements,
+          tileView: {
+            videoPeerIds: () => [],
+            getVideo: () => undefined,
+            removeTile: vi.fn(),
+            updateTileLabel: vi.fn(),
+            renderSelfPreview: vi.fn(),
+          } as unknown as TileView,
+          health: { start: vi.fn(), clearAll: vi.fn() } as unknown as RoomWiringContext["views"]["health"],
+          chat: { onMessage: vi.fn(), onRateLimited: vi.fn(), syncReady: vi.fn(), onFreshWelcome: onFreshWelcomeChat },
+        },
+        state: {
+          peerLeftTimers: new Map(),
+          getClient: () => clientStub as unknown as ReturnType<RoomWiringContext["state"]["getClient"]>,
+          getMesh: () => currentMesh,
+          setMesh: (m) => { currentMesh = m; },
+          getCapture: () => null,
+          isFocusedAndVisible: () => true,
+        },
+        actions: {
+          setStatus: vi.fn(),
+          setLobbyError: vi.fn(),
+          showTransientRoomNotice: vi.fn(),
+          scrubRoomUrl: vi.fn(),
+          teardownPeer: vi.fn((peerId: string) => {
+            currentMesh?.removeMember(peerId);
+            h.session.members.delete(peerId);
+          }),
+          renderInviteMenu: vi.fn(),
+          renderRoster: vi.fn(),
+          renderJoinChip: vi.fn(),
+          syncViewState: vi.fn(),
+          stopSharing: vi.fn().mockResolvedValue(undefined),
+          leaveRoom: vi.fn(),
+        },
+      };
+      const handlers = buildSignalingHandlers(ctx, "RCVR2345", h.session.joinGeneration, () => undefined);
+
+      // Initial fresh welcome with Sharer A and departing Peer Z
+      handlers.onWelcome(
+        "v-1",
+        [
+          { id: "v-1", name: "Viewer", sharing: false },
+          { id: "sharer-a", name: "Alice", sharing: true },
+          { id: "peer-z", name: "Zoe", sharing: false },
+        ],
+        { host: false, locked: false },
+      );
+      expect(onFreshWelcomeChat).toHaveBeenCalledTimes(1);
+      tileCtrl.setVolumeFromSlider("sharer-a", 140);
+      tileCtrl.setVolumeFromSlider("peer-z", 50);
+      popovers.enqueueArrivalUnchecked({ id: "sharer-a", name: "Alice" });
+      popovers.enqueueArrivalUnchecked({ id: "peer-z", name: "Zoe" });
+
+      // 1. reconnectFresh() returning false must NOT burn retry budget or arm cooldown
+      allowReconnectFresh = false;
+      await currentMesh!.handleSignal("sharer-a", { k: "offer", sdp: "v=0\r\no=- 11 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n" });
+      const pc1 = MinimalPc.instances.at(-1)!;
+      pc1.connectionState = "failed";
+      pc1.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(reconnectFresh).toHaveBeenCalledTimes(1);
+
+      // Re-enabling reconnectFresh succeeds immediately (no 15s cooldown burned!)
+      allowReconnectFresh = true;
+      currentMesh!.reconcileAfterResume();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(reconnectFresh).toHaveBeenCalledTimes(2);
+
+      // 2. Recovery fresh welcome preserves chat + sharer-a listening/unread while pruning departed peer-z
+      handlers.onWelcome(
+        "v-2",
+        [
+          { id: "v-2", name: "Viewer", sharing: false },
+          { id: "sharer-a", name: "Alice", sharing: true },
+          { id: "sharer-b", name: "Bob", sharing: true },
+        ],
+        { host: false, locked: false },
+      );
+      expect(onFreshWelcomeChat).toHaveBeenCalledTimes(1);
+      expect(tileCtrl.listeningFor("sharer-a").volume).toBeCloseTo(1.4);
+      expect(tileCtrl.listeningFor("peer-z").volume).toBe(1);
+      expect(popovers.unreadPeerIds.has("sharer-a")).toBe(true);
+      expect(popovers.unreadPeerIds.has("peer-z")).toBe(false);
+
+      // 3. Second failure inside 15s cooldown schedules viewerRecoveryTimer (fires at remaining cooldown);
+      //    sharer-a connecting while sharer-b is still missing does NOT reset retry budget
+      await currentMesh!.handleSignal("sharer-a", { k: "offer", sdp: "v=0\r\no=- 12 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n" });
+      const pcA2 = MinimalPc.instances.at(-1)!;
+      pcA2.connectionState = "connected";
+      pcA2.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(5_500); // sharer-b missing-viewer timer fires inside 15s cooldown
+      expect(reconnectFresh).toHaveBeenCalledTimes(2); // deferred by cooldown timer
+      await vi.advanceTimersByTimeAsync(9_500); // cooldown expires -> 2nd recovery attempt fires
+      expect(reconnectFresh).toHaveBeenCalledTimes(3);
+
+      // 4. onStatus("closed") clears viewerRecoveryPending so subsequent normal welcome resets chat cleanly
+      handlers.onStatus("closed");
+      handlers.onWelcome(
+        "v-3",
+        [
+          { id: "v-3", name: "Viewer", sharing: false },
+          { id: "sharer-a", name: "Alice", sharing: true },
+          { id: "sharer-b", name: "Bob", sharing: true },
+        ],
+        { host: false, locked: false },
+      );
+      expect(onFreshWelcomeChat).toHaveBeenCalledTimes(2);
+
+      // Budget is now exhausted (2 attempts). Connect sharer-a, then replace broken sharer-b as non-sharing -> resets budget!
+      await currentMesh!.handleSignal("sharer-a", { k: "offer", sdp: "v=0\r\no=- 13 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n" });
+      const pcA3 = MinimalPc.instances.at(-1)!;
+      pcA3.connectionState = "connected";
+      pcA3.onconnectionstatechange?.();
+      handlers.onPeerJoined({ id: "sharer-b2", name: "Bob", sharing: false }, "sharer-b");
+
+      // Backward clock skew guard: moving system time backward still allows immediate recovery after budget reset
+      vi.setSystemTime(new Date("2026-06-01T11:00:00Z"));
+      pcA3.connectionState = "failed";
+      pcA3.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(reconnectFresh).toHaveBeenCalledTimes(4);
+
+      // 5. Arm cooldown retry timer and verify handlers.onDispose() clears it cleanly (zero dangling timers)
+      currentMesh!.reconcileAfterResume();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(vi.getTimerCount()).toBeGreaterThan(0);
+      currentMesh!.close();
+      handlers.onDispose?.();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 });
 

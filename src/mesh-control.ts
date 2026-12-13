@@ -19,6 +19,7 @@ export interface MeshCallbacks {
   onRemoteStream: (peerId: PeerId, stream: MediaStream) => void;
   onRemoteStreamGone: (peerId: PeerId) => void;
   onConnectionState: (peerId: PeerId, state: RTCPeerConnectionState) => void;
+  onViewerLinkFailed?: (peerId: PeerId) => void;
 }
 
 /** Peer-to-peer control traffic. Deliberately NOT routed through the server. */
@@ -164,11 +165,14 @@ export function isIncompatibleSdpError(err: unknown): boolean {
 const CONNECT_STALL_MS = 4_000;
 const OFFER_TIMEOUT_MS = 5_000;
 const POLITE_STALL_STAGGER_MS = 1_500;
+export const VIEWER_FAILED_RECOVERY_MS = 2_500;
+export const VIEWER_STALL_RECOVERY_MS: number = CONNECT_STALL_MS + POLITE_STALL_STAGGER_MS;
 
 interface StallWatchdogCallbacks {
   onRestartIce: () => void;
   onOfferTimeout: () => void;
   onEscalateReplace: () => void;
+  onViewerFailed?: () => void;
 }
 
 interface StallWatchdogState {
@@ -181,21 +185,51 @@ interface StallWatchdogState {
   hasRemoteDescription: boolean;
 }
 
+type WatchdogMode = "idle" | "offer" | "connect" | "viewer-failed" | "viewer-stall";
+
 /**
- * Guards an active sender link against getting wedged after glare rollback
- * (Chrome leaving iceConnectionState === "new" with zero candidates) or a lost
- * offer / silent remote teardown. Escalates to full link replacement after one
- * bounded retry so links can never livelock on retired or incompatible sessions.
+ * Guards active links against getting wedged after glare rollback, lost offers,
+ * silent remote teardown, or asymmetric viewer-side ICE failure. Sharers escalate
+ * from ICE restart to link replacement; viewers wait briefly for the sharer to
+ * restart ICE, then notify the host/room recovery path without sending SDP offers.
  */
 export class LinkStallWatchdog {
   private timer: ReturnType<typeof setTimeout> | null = null;
-  private mode: "idle" | "offer" | "connect" = "idle";
+  private mode: WatchdogMode = "idle";
   private recoveryStep = 0;
   private offerRetries = 0;
+  private viewerFailedFired = false;
+  private allowViewerStall = false;
   private readonly cb: StallWatchdogCallbacks;
 
   constructor(cb: StallWatchdogCallbacks) {
     this.cb = cb;
+  }
+
+  private syncViewer(state: StallWatchdogState): void {
+    this.offerRetries = 0;
+    this.recoveryStep = 0;
+    if (state.connectionState === "connected") {
+      this.viewerFailedFired = false;
+      this.allowViewerStall = false;
+      this.clear();
+      return;
+    }
+    if (!state.remoteSharing || state.signalingState !== "stable" || !state.hasRemoteDescription) {
+      this.clear();
+      return;
+    }
+    if (this.viewerFailedFired) {
+      this.clear();
+      return;
+    }
+    if (state.connectionState === "failed") {
+      this.arm("viewer-failed", VIEWER_FAILED_RECOVERY_MS);
+    } else if (this.allowViewerStall && state.connectionState !== "closed") {
+      this.arm("viewer-stall", VIEWER_STALL_RECOVERY_MS);
+    } else {
+      this.clear();
+    }
   }
 
   sync(state: StallWatchdogState): void {
@@ -204,15 +238,19 @@ export class LinkStallWatchdog {
       return;
     }
     if (state.signalingState === "have-local-offer") {
-      if (this.offerRetries >= 2) return;
+      if (this.offerRetries >= 2) {
+        this.clear();
+        return;
+      }
       this.arm("offer", OFFER_TIMEOUT_MS);
       return;
     }
     if (!state.isSending) {
-      this.offerRetries = 0;
-      this.clear();
+      this.syncViewer(state);
       return;
     }
+    this.viewerFailedFired = false;
+    this.allowViewerStall = false;
     if (state.connectionState === "connected") {
       this.recoveryStep = 0;
       this.offerRetries = 0;
@@ -220,7 +258,10 @@ export class LinkStallWatchdog {
       return;
     }
     if (state.signalingState === "stable" && state.hasRemoteDescription) {
-      if (this.recoveryStep >= 2) return;
+      if (this.recoveryStep >= 2) {
+        this.clear();
+        return;
+      }
       const stagger = state.polite && state.remoteSharing && this.recoveryStep === 0 ? POLITE_STALL_STAGGER_MS : 0;
       this.arm("connect", CONNECT_STALL_MS + stagger);
       return;
@@ -228,7 +269,35 @@ export class LinkStallWatchdog {
     this.clear();
   }
 
-  private arm(nextMode: "offer" | "connect", delayMs: number): void {
+  private onTimerFired(firedMode: WatchdogMode): void {
+    if (firedMode === "offer") {
+      if (this.offerRetries === 0) {
+        this.offerRetries = 1;
+        this.arm("offer", OFFER_TIMEOUT_MS);
+        this.cb.onOfferTimeout();
+        return;
+      }
+      this.offerRetries = 2;
+      this.cb.onEscalateReplace();
+      return;
+    }
+    if (firedMode === "viewer-failed" || firedMode === "viewer-stall") {
+      this.viewerFailedFired = true;
+      this.allowViewerStall = false;
+      this.cb.onViewerFailed?.();
+      return;
+    }
+    if (this.recoveryStep === 0) {
+      this.recoveryStep = 1;
+      this.arm("connect", CONNECT_STALL_MS);
+      this.cb.onRestartIce();
+      return;
+    }
+    this.recoveryStep = 2;
+    this.cb.onEscalateReplace();
+  }
+
+  private arm(nextMode: Exclude<WatchdogMode, "idle">, delayMs: number): void {
     if (this.timer !== null && this.mode === nextMode) return;
     this.clear();
     this.mode = nextMode;
@@ -236,25 +305,7 @@ export class LinkStallWatchdog {
       const firedMode = this.mode;
       this.timer = null;
       this.mode = "idle";
-      if (firedMode === "offer") {
-        if (this.offerRetries === 0) {
-          this.offerRetries = 1;
-          this.arm("offer", OFFER_TIMEOUT_MS);
-          this.cb.onOfferTimeout();
-          return;
-        }
-        this.offerRetries = 2;
-        this.cb.onEscalateReplace();
-        return;
-      }
-      if (this.recoveryStep === 0) {
-        this.recoveryStep = 1;
-        this.arm("connect", CONNECT_STALL_MS);
-        this.cb.onRestartIce();
-        return;
-      }
-      this.recoveryStep = 2;
-      this.cb.onEscalateReplace();
+      this.onTimerFired(firedMode);
     }, delayMs);
   }
 
@@ -266,9 +317,17 @@ export class LinkStallWatchdog {
     this.mode = "idle";
   }
 
+  resetViewerRecovery(allowStall?: boolean): void {
+    this.viewerFailedFired = false;
+    if (allowStall !== undefined) this.allowViewerStall = allowStall;
+    if (this.mode === "viewer-failed" || this.mode === "viewer-stall") this.clear();
+  }
+
   close(): void {
     this.recoveryStep = 0;
     this.offerRetries = 0;
+    this.viewerFailedFired = false;
+    this.allowViewerStall = false;
     this.clear();
   }
 }
@@ -292,6 +351,96 @@ export class PendingIceBuffer {
 
   clear(): void {
     this.queue = [];
+  }
+}
+
+export interface PeerControlHooks {
+  peerId: PeerId;
+  polite: boolean;
+  isClosed: () => boolean;
+  onRemoteClosed: () => void;
+  onRemoteViewingChange: (want: boolean, changed: boolean) => void;
+}
+
+/** Manages the single ordered `"control"` DataChannel for send-side viewer pause/resume. */
+export class PeerControlChannel {
+  private ch: RTCDataChannel | null = null;
+  private origin: "local" | "remote" | null = null;
+  private remoteWantsVideo = true;
+  private desiredView: boolean | null = null;
+  private readonly limiter = new ControlRateLimiter();
+  private readonly hooks: PeerControlHooks;
+
+  constructor(hooks: PeerControlHooks) {
+    this.hooks = hooks;
+  }
+
+  get isRemoteViewing(): boolean {
+    return this.remoteWantsVideo;
+  }
+
+  hasChannel(localSdp: string, remoteSdp: string): boolean {
+    return (
+      (this.ch !== null && this.ch.readyState !== "closed") ||
+      sdpHasDataChannel(localSdp) ||
+      sdpHasDataChannel(remoteSdp)
+    );
+  }
+
+  openLocal(pc: RTCPeerConnection): void {
+    this.bind(pc.createDataChannel("control", { ordered: true }), "local");
+  }
+
+  handleIncoming(ch: RTCDataChannel): void {
+    if (ch.label !== "control") { ch.close(); return; }
+    if (this.origin === "local" && !this.hooks.polite && this.ch?.readyState !== "closed") { ch.close(); return; }
+    this.bind(ch, "remote");
+  }
+
+  requestRemoteVideo(want: boolean): void {
+    this.desiredView = want;
+    this.flushViewRequest();
+  }
+
+  private flushViewRequest(): void {
+    if (this.desiredView === null || this.ch?.readyState !== "open") return;
+    const msg: ControlMessage = { c: "view", want: this.desiredView };
+    try {
+      this.ch.send(JSON.stringify(msg));
+    } catch (err) {
+      console.warn(`[mesh] could not send view state to ${this.hooks.peerId}`, err);
+    }
+  }
+
+  private detach(ch: RTCDataChannel | null): void {
+    if (!ch) return;
+    ch.onopen = null; ch.onmessage = null; ch.onclose = null;
+    ch.close();
+  }
+
+  private bind(ch: RTCDataChannel, origin: "local" | "remote"): void {
+    if (this.ch && this.ch !== ch) { this.limiter.close(); this.detach(this.ch); }
+    this.ch = ch;
+    this.origin = origin;
+    let opened = ch.readyState === "open";
+    ch.onopen = () => { opened = true; this.flushViewRequest(); };
+    if (opened) this.flushViewRequest();
+    ch.onclose = () => {
+      if (this.ch !== ch || this.hooks.isClosed() || !opened) return;
+      this.hooks.onRemoteClosed();
+    };
+    ch.onmessage = (ev) => {
+      this.limiter.handle(ev.data, (msg) => {
+        const prev = this.remoteWantsVideo;
+        this.remoteWantsVideo = msg.want;
+        this.hooks.onRemoteViewingChange(msg.want, prev !== msg.want);
+      });
+    };
+  }
+
+  close(): void {
+    this.limiter.close();
+    this.detach(this.ch);
   }
 }
 

@@ -354,4 +354,161 @@ describe("mesh-control", () => {
       vi.useRealTimers();
     }
   });
+
+  it("handles viewer-failed (2.5s), post-resume viewer-stall (5.5s), resetViewerRecovery, role isolation, and cross-mode timer clears", async () => {
+    vi.useFakeTimers();
+    try {
+      const onRestartIce = vi.fn();
+      const onOfferTimeout = vi.fn();
+      const onEscalateReplace = vi.fn();
+      const onViewerFailed = vi.fn();
+      const dog = new LinkStallWatchdog({ onRestartIce, onOfferTimeout, onEscalateReplace, onViewerFailed });
+
+      // 1. Viewer failed fires exactly at 2.5s once, and never fires on disconnected without allowStall
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerFailed).not.toHaveBeenCalled();
+
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "failed", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_499);
+      expect(onViewerFailed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onViewerFailed).toHaveBeenCalledTimes(1);
+
+      // Exhausted viewerFailedFired does not re-fire and clears cross-mode offer timer on return to stable
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "failed", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "failed", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onOfferTimeout).not.toHaveBeenCalled();
+      expect(onViewerFailed).toHaveBeenCalledTimes(1);
+
+      // 2. Post-resume allowStall=true arms 5.5s viewer-stall on connecting/disconnected (not closed),
+      //    and resetViewerRecovery() without arg preserves allowStall while restarting countdown
+      dog.resetViewerRecovery(true);
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "closed", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerFailed).toHaveBeenCalledTimes(1);
+
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "connecting", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      // Incoming sharer ICE-restart offer resets timer without wiping allowViewerStall
+      dog.resetViewerRecovery();
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "connecting", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(5_499);
+      expect(onViewerFailed).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onViewerFailed).toHaveBeenCalledTimes(2);
+
+      // 3. Role switch to sharer resets viewer flags cleanly and does not inherit viewerFailedFired into recoveryStep
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(onRestartIce).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(1);
+
+      // Exhausted recoveryStep >= 2 clears stale cross-mode offer timer when returning to stable
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "disconnected", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onOfferTimeout).not.toHaveBeenCalled();
+
+      // Exhausted offerRetries >= 2 clears stale connect timer on transition back to have-local-offer
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "connected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onOfferTimeout).toHaveBeenCalledTimes(1);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onRestartIce).toHaveBeenCalledTimes(1);
+
+      // Non-sharing remote or missing remoteDescription clears viewer timer; connected resets allowViewerStall
+      dog.resetViewerRecovery(true);
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "connecting", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: false,
+        connectionState: "connecting", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerFailed).toHaveBeenCalledTimes(2);
+
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "connected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "connecting", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerFailed).toHaveBeenCalledTimes(2);
+
+      // resetViewerRecovery(false) explicitly clears allowViewerStall and cancels active viewer-failed timer
+      dog.resetViewerRecovery(true);
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "failed", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(1_500);
+      dog.resetViewerRecovery(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onViewerFailed).toHaveBeenCalledTimes(2);
+      // With allowViewerStall cleared to false, connecting does not arm viewer-stall
+      dog.sync({
+        closed: false, isSending: false, polite: true, remoteSharing: true,
+        connectionState: "connecting", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onViewerFailed).toHaveBeenCalledTimes(2);
+      dog.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

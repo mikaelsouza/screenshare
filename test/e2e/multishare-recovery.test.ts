@@ -20,10 +20,12 @@ let browser: Browser | undefined;
 interface WsTestStats {
   socketCount: number;
   welcomeSelfIds: string[];
+  errorCodes: string[];
 }
 
 interface WsTestControl {
   dropWebSocket: (ms: number) => number;
+  halfOpenDrop: () => number;
   setWsDelayMs: (ms: number) => void;
   getStats: () => WsTestStats;
 }
@@ -31,18 +33,22 @@ interface WsTestControl {
 const INSTALL_WS_CONTROLS = (): void => {
   const sockets: WebSocket[] = [];
   const welcomeSelfIds: string[] = [];
+  const errorCodes: string[] = [];
   let blockUntil = 0;
   let delayMs = 0;
   const NativeWS = window.WebSocket;
   const WrappedWS = function (this: WebSocket, url: string | URL, protocols?: string | string[]) {
     const ws = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
     sockets.push(ws);
+    const socketIdx = sockets.length - 1;
     ws.addEventListener("message", (ev) => {
       if (typeof ev.data !== "string") return;
       try {
-        const parsed = JSON.parse(ev.data) as { t?: unknown; selfId?: unknown };
+        const parsed = JSON.parse(ev.data) as { t?: unknown; selfId?: unknown; code?: unknown };
         if (parsed.t === "welcome" && typeof parsed.selfId === "string") {
           welcomeSelfIds.push(parsed.selfId);
+        } else if (parsed.t === "error" && typeof parsed.code === "string" && socketIdx === sockets.length - 1) {
+          errorCodes.push(parsed.code);
         }
       } catch {
         /* ignore non-JSON frames */
@@ -94,12 +100,25 @@ const INSTALL_WS_CONTROLS = (): void => {
       }
       return closedCount;
     },
+    halfOpenDrop: () => {
+      let dropped = 0;
+      for (const s of sockets) {
+        if (s.readyState === WebSocket.OPEN && typeof s.onclose === "function") {
+          dropped++;
+          s.send = () => {};
+          s.onmessage = null;
+          s.onclose(new CloseEvent("close", { code: 1006, wasClean: false }));
+        }
+      }
+      return dropped;
+    },
     setWsDelayMs: (ms: number) => {
       delayMs = ms;
     },
     getStats: () => ({
       socketCount: sockets.length,
       welcomeSelfIds: [...welcomeSelfIds],
+      errorCodes: [...errorCodes],
     }),
   };
   Reflect.set(window, "__wsTestControl", ctrl);
@@ -484,6 +503,139 @@ void describe("multi-sharer recovery (real Chrome E2E)", () => {
         aliceTotalPcs <= 3,
         `expected Alice to converge without PC replacement storm, got ${String(aliceTotalPcs)} allocated PCs`,
       );
+    } finally {
+      await closeAll();
+    }
+  });
+
+  void it("preserves viewer tile and answers live sharer restartIce() after half-open WebSocket resume while PC is disconnected", async () => {
+    const { peers, closeAll } = await openRoom(["alice", "bob"]);
+    const [alice, bob] = peers as [TestPeer, TestPeer];
+    try {
+      await startShare(alice);
+      await assertAllSeeSharers(peers, [alice], "half-open-init");
+
+      const beforeStats = await bob.page.evaluate(() => {
+        const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+        const pc = window.__pcs.find((p) => p.signalingState !== "closed" && p.connectionState !== "closed");
+        if (!ctrl || !pc) return null;
+        const stats = ctrl.getStats();
+        Object.defineProperty(pc, "connectionState", { configurable: true, get: () => "disconnected" });
+        pc.dispatchEvent(new Event("connectionstatechange"));
+        const dropped = ctrl.halfOpenDrop();
+        return { stats, dropped };
+      });
+      assert.ok(beforeStats !== null && beforeStats.dropped >= 1, "expected Bob halfOpenDrop to trigger reconnect");
+      const origSelfId = beforeStats.stats.welcomeSelfIds[0]!;
+
+      // Wait for Bob's in-place resume welcome (same selfId)
+      const deadline = Date.now() + 12_000;
+      let resumed: WsTestStats | null = null;
+      while (Date.now() < deadline) {
+        const stats = await bob.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          return ctrl ? ctrl.getStats() : null;
+        });
+        if (stats && stats.welcomeSelfIds.length > beforeStats.stats.welcomeSelfIds.length) {
+          resumed = stats;
+          break;
+        }
+        await sleep(150);
+      }
+      assert.ok(resumed !== null, "Bob did not receive in-place resume welcome");
+      assert.equal(resumed.welcomeSelfIds.at(-1), origSelfId, "expected in-place resume to preserve Bob selfId");
+
+      // Bob must NOT have torn down the live tile or closed the viewer PC
+      const afterResume = await bob.page.evaluate(() => ({
+        tiles: document.querySelectorAll(".tile:not(.tile-self)").length,
+        openPcs: window.__pcs.filter((p) => p.signalingState !== "closed").length,
+      }));
+      assert.equal(afterResume.tiles, 1, "viewer tile must stay mounted across half-open resume");
+      assert.equal(afterResume.openPcs, 1, "viewer PC must stay open across half-open resume");
+
+      // Alice triggers restartIce() using the exact same live SDP session ID; Bob must answer it and keep advancing frames
+      const aliceRestarted = await alice.page.evaluate(async () => {
+        const pc = window.__pcs.find((p) => p.signalingState !== "closed");
+        if (!pc) return false;
+        pc.restartIce();
+        return true;
+      });
+      assert.equal(aliceRestarted, true, "expected Alice to have an open PC for restartIce()");
+
+      // Restore native connectionState getter on Bob so real WebRTC connected state reports normally
+      await bob.page.evaluate(() => {
+        const pc = window.__pcs.find((p) => p.signalingState !== "closed");
+        if (!pc) return;
+        Reflect.deleteProperty(pc, "connectionState");
+        pc.dispatchEvent(new Event("connectionstatechange"));
+      });
+      await assertAllSeeSharers(peers, [alice], "half-open-post-restart-ice", 12_000);
+    } finally {
+      await closeAll();
+    }
+  });
+
+  void it("recovers asymmetric viewer-side ICE failure cleanly via fresh rejoin while preserving chat and audio settings", async () => {
+    const { peers, closeAll } = await openRoom(["alice", "bob"]);
+    const [alice, bob] = peers as [TestPeer, TestPeer];
+    try {
+      await startShare(alice);
+      await assertAllSeeSharers(peers, [alice], "ice-fail-init");
+
+      // Seed chat history and custom tile volume before inducing viewer-side ICE failure
+      await alice.page.click("#chat-btn");
+      await alice.page.fill("#chat-input", "keep-chat-alive");
+      await alice.page.keyboard.press("Enter");
+      await bob.page.click("#chat-btn");
+      await bob.page.waitForFunction(
+        () => (document.querySelector("#chat-messages")?.textContent ?? "").includes("keep-chat-alive"),
+        undefined,
+        { timeout: 6_000 },
+      );
+      await bob.page.evaluate(() => {
+        const slider = document.querySelector<HTMLInputElement>(".tile:not(.tile-self) .tile-volume");
+        if (!slider) return;
+        slider.value = "145";
+        slider.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+
+      const beforeStats = await bob.page.evaluate(() => {
+        const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+        const pc = window.__pcs.find((p) => p.signalingState !== "closed");
+        if (!ctrl || !pc) return null;
+        const stats = ctrl.getStats();
+        Object.defineProperty(pc, "connectionState", { configurable: true, get: () => "failed" });
+        pc.dispatchEvent(new Event("connectionstatechange"));
+        return stats;
+      });
+      assert.ok(beforeStats !== null, "expected Bob to have an active PC and __wsTestControl");
+      const origSelfId = beforeStats.welcomeSelfIds[0]!;
+
+      // Wait ~2.5s+ for Bob's viewer-failed watchdog to perform reconnectFresh() (fresh selfId, zero server errors)
+      const deadline = Date.now() + 12_000;
+      let recovered: WsTestStats | null = null;
+      while (Date.now() < deadline) {
+        const stats = await bob.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          return ctrl ? ctrl.getStats() : null;
+        });
+        if (stats && stats.welcomeSelfIds.length > beforeStats.welcomeSelfIds.length) {
+          recovered = stats;
+          break;
+        }
+        await sleep(200);
+      }
+      assert.ok(recovered !== null, "Bob did not recover via reconnectFresh() after viewer ICE failure");
+      assert.notEqual(recovered.welcomeSelfIds.at(-1), origSelfId, "expected reconnectFresh() to issue a fresh selfId");
+      assert.deepEqual(recovered.errorCodes, [], `unexpected signaling errors: ${recovered.errorCodes.join(",")}`);
+
+      await assertAllSeeSharers(peers, [alice], "ice-fail-recovered-live", 12_000);
+      const preserved = await bob.page.evaluate(() => ({
+        chatText: document.querySelector("#chat-messages")?.textContent ?? "",
+        volume: document.querySelector<HTMLInputElement>(".tile:not(.tile-self) .tile-volume")?.value ?? "",
+      }));
+      assert.ok(preserved.chatText.includes("keep-chat-alive"), "expected chat history to survive viewer recovery");
+      assert.equal(preserved.volume, "145", "expected peer audio slider preference to survive viewer recovery");
     } finally {
       await closeAll();
     }

@@ -43,6 +43,7 @@ export interface SignalingHandlers {
   onChat?(msg: ChatMessage): void;
   onError(code: string, message: string): void;
   onStatus(status: "connecting" | "open" | "closed"): void;
+  onDispose?(): void;
 }
 
 /**
@@ -77,6 +78,7 @@ const FATAL_ERROR_CODES: ReadonlySet<string> = new Set([
 
 export class SignalingClient {
   private ws: WebSocket | null = null;
+  private retiringWs: WebSocket | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private attempts = 0;
@@ -155,12 +157,20 @@ export class SignalingClient {
     if (typeof window !== "undefined") window.removeEventListener("online", this.onOnline);
   }
 
-  private detachCurrentSocket(): void {
+  private closeRetiringSocket(): void {
+    const old = this.retiringWs;
+    this.retiringWs = null;
+    if (old) { try { old.close(1000); } catch {} }
+  }
+
+  private detachCurrentSocket(keepOpen = false): void {
     this.stopPing();
-    if (!this.ws) return;
+    this.closeRetiringSocket();
     const oldWs = this.ws;
     this.ws = null;
-    this.detachSocket(oldWs);
+    if (!oldWs) return;
+    if (keepOpen) { this.detachSocket(oldWs, true); this.retiringWs = oldWs; }
+    else this.detachSocket(oldWs, false);
   }
 
   private hitInitialRetryLimit(): boolean {
@@ -173,13 +183,67 @@ export class SignalingClient {
   private markFatal(): void {
     this.fatal = true;
     this.socketWelcomed = false;
+    this.closeRetiringSocket();
     this.clearPendingBuffers();
     this.stopPing();
     this.clearReconnectTimer();
     this.removeListeners();
   }
 
-  connect(): void {
+  /**
+   * Reconnect once without `resume: true`, `hostToken`, or `password` (using only
+   * `rejoinToken`) so active sharers tear down and re-offer dead viewer links while
+   * making stale-tab host takeover impossible.
+   */
+  reconnectFresh(): boolean {
+    if (!this.isReady) return false;
+    const { rejoinToken } = this.tokens?.() ?? {};
+    if (!(this.pendingRejoinToken ?? rejoinToken)) return false;
+    this.openSocket(true);
+    return true;
+  }
+
+  connect(): void { this.openSocket(false); }
+
+  private shouldFallbackFromFreshJoin(freshJoin: boolean, wasWelcomed: boolean, code?: string): boolean {
+    return freshJoin && !wasWelcomed && code !== "kicked" && code !== "session-replaced";
+  }
+
+  private fallbackFromFreshJoin(ws: WebSocket): void {
+    this.handlers.onStatus("closed");
+    if (!this.closedByUs && !this.fatal && this.ws === ws) this.openSocket(false);
+  }
+
+  private handleSocketClose(ev: CloseEvent, ws: WebSocket, freshJoin: boolean, wasWelcomed: boolean): void {
+    const isPolicyClose = ev.code === POLICY_VIOLATION || ev.code === MESSAGE_TOO_BIG;
+    if (isPolicyClose && this.shouldFallbackFromFreshJoin(freshJoin, wasWelcomed, this.lastError?.code)) {
+      this.fallbackFromFreshJoin(ws);
+      return;
+    }
+    this.handlers.onStatus("closed");
+    // 1008 / 1009 close means the server rejected this socket permanently.
+    if (isPolicyClose) {
+      const prevErr = this.lastError;
+      this.markFatal();
+      if (!this.receivedError) this.handlers.onError("bad-password", ev.reason || "Invalid or expired room invite.");
+      else if (prevErr) this.handlers.onError(prevErr.code, prevErr.message);
+      return;
+    }
+    // Capacity is transient, so retry — but bounded, and say so when giving up.
+    if (ev.code === TRY_AGAIN_LATER) {
+      this.capacityRefusals++;
+      if (this.capacityRefusals > MAX_CAPACITY_RETRIES) {
+        this.markFatal();
+        this.handlers.onError("rate-limited", "The room is still at capacity. Try again in a minute.");
+        return;
+      }
+    } else if (this.hitInitialRetryLimit()) {
+      return;
+    }
+    if (!this.closedByUs) this.scheduleReconnect();
+  }
+
+  private openSocket(freshJoin: boolean): void {
     if (this.fatal) return;
     this.started = true;
     this.closedByUs = false;
@@ -189,7 +253,7 @@ export class SignalingClient {
     this.joinSentSharing = undefined;
     this.serverSharing = null;
     this.clearReconnectTimer();
-    this.detachCurrentSocket();
+    this.detachCurrentSocket(freshJoin);
     this.handlers.onStatus("connecting");
 
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -211,8 +275,8 @@ export class SignalingClient {
       this.lastReceivedAt = Date.now();
       this.handlers.onStatus("open");
       if (!this.isActiveOpenSocket(ws)) return;
-      const joinMsg = this.buildJoinMessage();
-      this.joinSentSharing = this.welcomed ? this.sharing : undefined;
+      const joinMsg = this.buildJoinMessage(freshJoin);
+      this.joinSentSharing = joinMsg.t === "join" ? joinMsg.sharing : undefined;
       this.sendRaw(joinMsg);
       if (this.isActiveOpenSocket(ws)) this.startPing();
     };
@@ -223,70 +287,41 @@ export class SignalingClient {
       const raw = String(ev.data);
       if (raw === PONG || raw === PING) return; // keepalive, not protocol traffic
       const msg = parseServerMessage(raw);
-      if (!msg) {
-        console.warn("[signaling] unparseable message", { length: raw.length });
-        return;
-      }
-      this.dispatch(msg, ws);
+      if (!msg) { console.warn("[signaling] unparseable message", { length: raw.length }); return; }
+      this.dispatch(msg, ws, freshJoin);
     };
 
     ws.onclose = (ev): void => {
       if (this.ws !== ws) return;
+      const wasWelcomed = this.socketWelcomed;
       this.socketWelcomed = false;
       this.serverSharing = null;
       this.stopPing();
+      this.closeRetiringSocket();
       // Closed on purpose: whoever closed it has already said what happened, e.g. that
       // the host removed us, and "Connection closed" would overwrite it.
       if (this.closedByUs || this.fatal) return;
-      this.handlers.onStatus("closed");
-      // 1008 / 1009 close means the server rejected this socket permanently.
-      if (ev.code === POLICY_VIOLATION || ev.code === MESSAGE_TOO_BIG) {
-        const prevErr = this.lastError;
-        this.markFatal();
-        if (!this.receivedError) {
-          this.handlers.onError("bad-password", ev.reason || "Invalid or expired room invite.");
-        } else if (prevErr) {
-          this.handlers.onError(prevErr.code, prevErr.message);
-        }
-        return;
-      }
-      // Capacity is transient, so retry — but bounded, and say so when giving up.
-      if (ev.code === TRY_AGAIN_LATER) {
-        this.capacityRefusals++;
-        if (this.capacityRefusals > MAX_CAPACITY_RETRIES) {
-          this.markFatal();
-          this.handlers.onError("rate-limited", "The room is still at capacity. Try again in a minute.");
-          return;
-        }
-      } else if (this.hitInitialRetryLimit()) {
-        return;
-      }
-      if (!this.closedByUs) this.scheduleReconnect();
+      this.handleSocketClose(ev, ws, freshJoin, wasWelcomed);
     };
 
-    ws.onerror = (): void => {
-      if (this.ws !== ws) return;
-      // 'close' always follows; reconnect is handled there.
-    };
+    ws.onerror = (): void => { if (this.ws !== ws) return; };
   }
 
   private isActiveOpenSocket(ws: WebSocket): boolean {
     return this.ws === ws && ws.readyState === WebSocket.OPEN && !this.closedByUs && !this.fatal;
   }
 
-  private buildJoinMessage(): ClientMessage {
+  private buildJoinMessage(freshJoin: boolean): ClientMessage {
     const joinMsg: ClientMessage = { t: "join", room: this.room, displayName: this.displayName };
     const { password, hostToken, rejoinToken } = this.tokens?.() ?? {};
+    const effectiveRejoinToken = this.pendingRejoinToken ?? rejoinToken;
+    if (effectiveRejoinToken) joinMsg.rejoinToken = effectiveRejoinToken;
+    if (freshJoin) return joinMsg;
     const effectivePassword = this.pendingPassword ?? password;
     const effectiveHostToken = this.pendingHostToken ?? hostToken;
-    const effectiveRejoinToken = this.pendingRejoinToken ?? rejoinToken;
     if (effectivePassword) joinMsg.password = effectivePassword;
     if (effectiveHostToken) joinMsg.hostToken = effectiveHostToken;
-    if (effectiveRejoinToken) joinMsg.rejoinToken = effectiveRejoinToken;
-    if (this.welcomed) {
-      joinMsg.resume = true;
-      joinMsg.sharing = this.sharing;
-    }
+    if (this.welcomed) { joinMsg.resume = true; joinMsg.sharing = this.sharing; }
     return joinMsg;
   }
 
@@ -338,6 +373,7 @@ export class SignalingClient {
     this.capacityRefusals = 0;
     this.welcomed = true;
 
+    this.closeRetiringSocket();
     this.handlers.onWelcome(msg.selfId, msg.peers, {
       host: msg.host === true,
       ...(typeof msg.password === "string" ? { password: msg.password } : {}),
@@ -347,21 +383,25 @@ export class SignalingClient {
     });
   }
 
-  private handleError(msg: Extract<ServerMessage, { t: "error" }>): void {
+  private handleError(msg: Extract<ServerMessage, { t: "error" }>, ws: WebSocket, freshJoin: boolean): void {
     this.receivedError = true;
     this.lastError = { code: msg.code, message: msg.message };
+    if (this.shouldFallbackFromFreshJoin(freshJoin, this.socketWelcomed, msg.code)) {
+      this.fallbackFromFreshJoin(ws);
+      return;
+    }
     if (FATAL_ERROR_CODES.has(msg.code)) this.markFatal();
     this.handlers.onError(msg.code, msg.message);
   }
 
-  private dispatch(msg: ServerMessage, ws: WebSocket): void {
+  private dispatch(msg: ServerMessage, ws: WebSocket, freshJoin: boolean): void {
     switch (msg.t) {
       case "welcome": this.handleWelcome(msg, ws); break;
       case "peer-joined": this.handlers.onPeerJoined(msg.peer, msg.replaces); break;
       case "peer-left": this.handlers.onPeerLeft(msg.id, msg.kicked); break;
       case "signal": this.handlers.onSignal(msg.from, msg.data); break;
       case "peer-state": this.handlers.onPeerState(msg.id, msg.sharing); break;
-      case "error": this.handleError(msg); break;
+      case "error": this.handleError(msg, ws, freshJoin); break;
       case "room-state":
       case "room-password":
       case "peer-renamed":
@@ -487,22 +527,17 @@ export class SignalingClient {
     this.handleWakeup();
   };
 
+  private sendPingOrReconnect(): void {
+    try { this.ws?.send(PING); } catch { this.reconnectNow(); }
+  }
+
   private handleWakeup(): void {
-    if (!this.started || this.closedByUs || this.fatal) return;
-    if (this.ws?.readyState === WebSocket.CONNECTING) return;
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      if (this.lastReceivedAt > 0 && Date.now() - this.lastReceivedAt > 65_000) {
-        this.reconnectNow();
-      } else {
-        try {
-          this.ws.send(PING);
-        } catch {
-          this.reconnectNow();
-        }
-      }
-    } else {
+    if (!this.started || this.closedByUs || this.fatal || this.ws?.readyState === WebSocket.CONNECTING) return;
+    if (this.ws?.readyState !== WebSocket.OPEN || (this.lastReceivedAt > 0 && Date.now() - this.lastReceivedAt > 65_000)) {
       this.reconnectNow();
+      return;
     }
+    this.sendPingOrReconnect();
   }
 
   private reconnectNow(): void {
@@ -522,11 +557,7 @@ export class SignalingClient {
         this.reconnectNow();
         return;
       }
-      try {
-        this.ws.send(PING);
-      } catch {
-        this.reconnectNow();
-      }
+      this.sendPingOrReconnect();
     }, PING_INTERVAL_MS);
   }
 
@@ -540,20 +571,12 @@ export class SignalingClient {
     // Exponential backoff with jitter, capped at 15s.
     const delay = Math.min(15_000, 500 * 2 ** this.attempts) * (0.7 + Math.random() * 0.6);
     this.attempts++;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      this.connect();
-    }, delay);
+    this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; this.connect(); }, delay);
   }
 
-  private detachSocket(ws: WebSocket): void {
-    ws.onopen = null;
-    ws.onmessage = null;
-    ws.onclose = null;
-    ws.onerror = null;
-    try {
-      ws.close(1000);
-    } catch {}
+  private detachSocket(ws: WebSocket, keepOpen = false): void {
+    ws.onopen = null; ws.onmessage = null; ws.onclose = null; ws.onerror = null;
+    if (!keepOpen) { try { ws.close(1000); } catch {} }
   }
 
   close(): void {
@@ -567,5 +590,6 @@ export class SignalingClient {
     this.clearPendingBuffers();
     this.clearReconnectTimer();
     this.detachCurrentSocket();
+    this.handlers.onDispose?.();
   }
 }
