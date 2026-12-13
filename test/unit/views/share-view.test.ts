@@ -40,7 +40,7 @@ function makeFakeShareSetup() {
   const setCapture = vi.fn(async (): Promise<void> => {});
   const mesh = { setCapture } as unknown as Mesh;
   const setSharing = vi.fn();
-  const client = { setSharing } as unknown as SignalingClient;
+  const client = { setSharing, syncSharing: setSharing } as unknown as SignalingClient;
 
   const session = new SessionController({
     getLocalStorage: () => null,
@@ -342,7 +342,7 @@ describe("ShareLifecycle.forceStop", () => {
         setPreset: vi.fn(),
         stop: setup.stopCaptureController,
       },
-      getClient: () => ({ setSharing }) as unknown as SignalingClient,
+      getClient: () => ({ setSharing, syncSharing: setSharing }) as unknown as SignalingClient,
       getMesh: () => activeMesh,
       closeAllPopovers: vi.fn(),
       setStatus,
@@ -470,7 +470,7 @@ describe("ShareLifecycle.forceStop", () => {
         setPreset: vi.fn(),
         stop: setup.stopCaptureController,
       },
-      getClient: () => ({ setSharing: setup.setSharing }) as unknown as SignalingClient,
+      getClient: () => ({ setSharing: setup.setSharing, syncSharing: setup.setSharing }) as unknown as SignalingClient,
       getMesh: () => activeMesh,
       closeAllPopovers: vi.fn(),
       setStatus,

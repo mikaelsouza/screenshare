@@ -199,13 +199,18 @@ export class LinkStallWatchdog {
   }
 
   sync(state: StallWatchdogState): void {
-    if (state.closed || !state.isSending) {
+    if (state.closed) {
       this.clear();
       return;
     }
     if (state.signalingState === "have-local-offer") {
       if (this.offerRetries >= 2) return;
       this.arm("offer", OFFER_TIMEOUT_MS);
+      return;
+    }
+    if (!state.isSending) {
+      this.offerRetries = 0;
+      this.clear();
       return;
     }
     if (state.connectionState === "connected") {

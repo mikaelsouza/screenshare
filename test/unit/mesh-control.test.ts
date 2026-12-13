@@ -334,6 +334,21 @@ describe("mesh-control", () => {
       await vi.advanceTimersByTimeAsync(4_000);
       expect(onRestartIce).toHaveBeenCalledTimes(3);
       expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      // Stopping share (!isSending) while still in have-local-offer keeps offer timeout armed so orphaned offers roll back
+      dog.sync({
+        closed: false, isSending: false, polite: false, remoteSharing: true,
+        connectionState: "connected", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onOfferTimeout).toHaveBeenCalledTimes(2);
+      // Returning to stable while !isSending resets offerRetries and clears armed timer
+      dog.sync({
+        closed: false, isSending: false, polite: false, remoteSharing: true,
+        connectionState: "connected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
       dog.close();
     } finally {
       vi.useRealTimers();

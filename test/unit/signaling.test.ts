@@ -1398,6 +1398,200 @@ describe("SignalingClient mutation & edge-case coverage", () => {
       randSpy.mockRestore();
     }
   });
+
+  it("never queues ephemeral live WebRTC signals or historical sharing toggles via sendLiveSignal and syncSharing", () => {
+    const h = handlers();
+    const c = new SignalingClient("ABCDEFGH", "alice", h);
+
+    // Pre-connect: live signals return false, syncSharing updates desired state without queueing
+    expect(c.sendLiveSignal("p2", { k: "offer", sdp: "pre-connect" })).toBe(false);
+    c.syncSharing(true);
+    c.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
+    // Pre-welcome: still not ready -> live signals dropped, no pending state frames queued
+    expect(c.sendLiveSignal("p2", { k: "offer", sdp: "pre-welcome" })).toBe(false);
+    expect(ws1.sent).toHaveLength(1);
+
+    // Initial welcome: serverSharing is false, so syncSharing(true) sends once and deduplicates repeats
+    ws1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    expect(ws1.sent).toHaveLength(1);
+    c.syncSharing(true);
+    c.syncSharing(true);
+    expect(ws1.sent).toHaveLength(2);
+    expect(JSON.parse(ws1.sent[1]!)).toEqual({ t: "state", sharing: true });
+
+    // While ready, sendLiveSignal transmits immediately and returns true
+    expect(c.sendLiveSignal("p2", { k: "offer", sdp: "live-offer" })).toBe(true);
+    expect(ws1.sent).toHaveLength(3);
+    expect(JSON.parse(ws1.sent[2]!)).toEqual({ t: "signal", to: "p2", data: { k: "offer", sdp: "live-offer" } });
+
+    // Disconnect: burst of offline signals + repeated sharing toggles queues ZERO frames
+    ws1.serverClose(1006);
+    for (let i = 0; i < 10; i++) {
+      expect(c.sendLiveSignal("p2", { k: "offer", sdp: `zombie-${i}` })).toBe(false);
+      c.syncSharing(i % 2 === 0);
+    }
+    c.syncSharing(true);
+
+    // Reconnect in-place (sameSelf): join carries final sharing=true, zero zombie offers, zero redundant state frames
+    vi.advanceTimersByTime(20_000);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "alice",
+      resume: true,
+      sharing: true,
+    });
+    ws2.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    c.syncSharing(true); // matches serverSharing=true -> deduplicated no-op
+    expect(ws2.sent).toHaveLength(1);
+
+    // Toggle sharing off AFTER ws3 sends join(sharing:true) but BEFORE welcome arrives -> syncSharing(false) emits delta
+    ws2.serverClose(1006);
+    vi.advanceTimersByTime(20_000);
+    const ws3 = FakeWebSocket.instances[2]!;
+    ws3.open();
+    expect(JSON.parse(ws3.sent[0]!)).toMatchObject({ t: "join", resume: true, sharing: true });
+    c.syncSharing(false);
+    ws3.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    c.syncSharing(false);
+    expect(ws3.sent).toHaveLength(2);
+    expect(JSON.parse(ws3.sent[1]!)).toEqual({ t: "state", sharing: false });
+
+    // Fresh non-resume welcome (!sameSelf) resets serverSharing=false so syncSharing(true) restores sharing while syncSharing(false) is no-op
+    c.syncSharing(true);
+    ws3.serverClose(1006);
+    vi.advanceTimersByTime(20_000);
+    const ws4 = FakeWebSocket.instances[3]!;
+    ws4.open();
+    ws4.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1-new", peers: [] }) });
+    c.syncSharing(true);
+    expect(ws4.sent).toHaveLength(2);
+    expect(JSON.parse(ws4.sent[1]!)).toEqual({ t: "state", sharing: true });
+
+    // Direct send({ t: "state" | "rename" }) syncs internal sharing/displayName and serverSharing
+    c.send({ t: "state", sharing: false });
+    c.send({ t: "rename", displayName: "alice-direct" });
+    c.syncSharing(false); // already synced via send()
+    expect(ws4.sent).toHaveLength(4);
+    c.close();
+  });
+
+  it("guards CLOSING welcomes, defers welcomed commit until flush succeeds, backs off on ws.send throws, preserves credentials, and resets on close()", () => {
+    // 1. Initial welcome whose pending flush throws does NOT set welcomed=true or bypass MAX_INITIAL_RETRIES
+    const h1 = handlers();
+    const c1 = new SignalingClient("ABCDEFGH", "alice", h1);
+    c1.connect();
+    const ws1 = FakeWebSocket.instances[0]!;
+    ws1.open();
+    c1.setSharing(true);
+    ws1.send = () => {
+      throw new Error("flush throw");
+    };
+    ws1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    expect(h1.onWelcome).not.toHaveBeenCalled();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    vi.advanceTimersByTime(20_000);
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    expect(JSON.parse(ws2.sent[0]!)).toEqual({ t: "join", room: "ABCDEFGH", displayName: "alice" });
+    // CLOSING welcome is ignored
+    ws2.readyState = FakeWebSocket.CLOSING;
+    ws2.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [] }) });
+    expect(h1.onWelcome).not.toHaveBeenCalled();
+    c1.close();
+
+    // 2. Repeated ws.send() throws on join back off via scheduleReconnect and hit MAX_INITIAL_RETRIES (8)
+    FakeWebSocket.instances = [];
+    const h2 = handlers();
+    const c2 = new SignalingClient("ABCDEFGH", "bob", h2);
+    c2.connect();
+    for (let i = 0; i < 8; i++) {
+      const ws = FakeWebSocket.instances[i]!;
+      ws.send = () => {
+        throw new Error("broken transport");
+      };
+      ws.open();
+      if (i < 7) {
+        expect(FakeWebSocket.instances).toHaveLength(i + 1);
+        vi.advanceTimersByTime(20_000);
+      }
+    }
+    expect(c2.isFatal).toBe(true);
+    expect(h2.onError).toHaveBeenCalledWith("connection-failed", expect.any(String));
+    vi.advanceTimersByTime(60_000);
+    expect(FakeWebSocket.instances).toHaveLength(8);
+
+    // 3. Reconnect welcome carrying rotated rejoinToken, password, and one-time promoted hostToken whose flush aborts preserves all credentials
+    FakeWebSocket.instances = [];
+    const h3 = handlers();
+    const c3 = new SignalingClient("ABCDEFGH", "carol", h3, () => ({
+      rejoinToken: "rtok-1",
+      password: "PASS1",
+    }));
+    c3.connect();
+    const a1 = FakeWebSocket.instances[0]!;
+    a1.open();
+    a1.onmessage?.({ data: JSON.stringify({ t: "welcome", selfId: "p1", peers: [], rejoinToken: "rtok-1" }) });
+    a1.serverClose(1006);
+    c3.setSharing(true);
+    vi.advanceTimersByTime(20_000);
+    const a2 = FakeWebSocket.instances[1]!;
+    a2.open();
+    a2.send = () => {
+      throw new Error("died mid-flush");
+    };
+    a2.onmessage?.({
+      data: JSON.stringify({
+        t: "welcome",
+        selfId: "p2",
+        peers: [],
+        host: true,
+        hostToken: "htok-promoted-1",
+        rejoinToken: "rtok-2",
+        password: "PASS2",
+      }),
+    });
+    vi.advanceTimersByTime(20_000);
+    const a3 = FakeWebSocket.instances[2]!;
+    a3.open();
+    expect(JSON.parse(a3.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "carol",
+      password: "PASS2",
+      hostToken: "htok-promoted-1",
+      rejoinToken: "rtok-2",
+      resume: true,
+      sharing: true,
+    });
+    a3.onmessage?.({
+      data: JSON.stringify({ t: "welcome", selfId: "p2", peers: [], host: true, rejoinToken: "rtok-3" }),
+    });
+    expect(h3.onWelcome).toHaveBeenLastCalledWith("p2", [], {
+      host: true,
+      hostToken: "htok-promoted-1",
+      rejoinToken: "rtok-3",
+      locked: false,
+    });
+
+    // 4. close() resets session state so subsequent connect() starts a clean fresh join without resume/sharing leak
+    c3.close();
+    c3.connect();
+    const a4 = FakeWebSocket.instances[3]!;
+    a4.open();
+    expect(JSON.parse(a4.sent[0]!)).toEqual({
+      t: "join",
+      room: "ABCDEFGH",
+      displayName: "carol",
+      password: "PASS1",
+      rejoinToken: "rtok-1",
+    });
+    c3.close();
+  });
 });
 
 

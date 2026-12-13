@@ -204,7 +204,7 @@ export class ShareLifecycle {
     this.ctx.tileCtrl.setSelfPreviewHidden(false);
     if (cap.audio) this.watchAudioEnded(cap.audio);
     this.ctx.tileView.renderSelfPreview(cap.stream);
-    this.ctx.getClient()?.setSharing(true);
+    this.ctx.getClient()?.syncSharing(true);
 
     try {
       await mesh.setCapture(cap);
@@ -233,7 +233,7 @@ export class ShareLifecycle {
     this.ctx.health.clearOutbound();
     this.ctx.tileCtrl.clearOutboundStats();
     this.ctx.tileView.renderSelfPreview(null);
-    this.ctx.getClient()?.setSharing(false);
+    this.ctx.getClient()?.syncSharing(false);
     syncMuteAudioButton(this.ctx.ui, this.activeCapture);
     this.ctx.syncViewState();
     this.ctx.renderRoster();

@@ -102,7 +102,7 @@ function makeWiringHarness(options?: {
     state: {
       peerLeftTimers: new Map(),
       getClient: () =>
-        ({ isReady: true, isFatal: true, setSharing: vi.fn(), signal: vi.fn() }) as unknown as ReturnType<
+        ({ isReady: true, isFatal: true, setSharing: vi.fn(), syncSharing: vi.fn(), signal: vi.fn(), sendLiveSignal: vi.fn() }) as unknown as ReturnType<
           RoomWiringContext["state"]["getClient"]
         >,
       getMesh: () => null,
@@ -715,9 +715,9 @@ describe("room-wiring recent rooms integration", () => {
     );
   });
 
-  it("reconciles mesh links on in-place resume (sending setSharing before offers) and reconnects unhealthy links on same-id peer-joined", () => {
+  it("reconciles mesh links on in-place resume (sending syncSharing before offers) and reconnects unhealthy links on same-id peer-joined", () => {
     const callOrder: string[] = [];
-    const setSharing = vi.fn((sharing: boolean) => callOrder.push(`setSharing:${String(sharing)}`));
+    const syncSharing = vi.fn((sharing: boolean) => callOrder.push(`syncSharing:${String(sharing)}`));
     const activeMesh = {
       memberIds: vi.fn(() => ["peer-b"]),
       peers: vi.fn(() => ["peer-b"]),
@@ -763,7 +763,7 @@ describe("room-wiring recent rooms integration", () => {
       state: {
         peerLeftTimers: new Map(),
         getClient: () =>
-          ({ isReady: true, isFatal: false, setSharing, signal: vi.fn() }) as unknown as ReturnType<
+          ({ isReady: true, isFatal: false, syncSharing, sendLiveSignal: vi.fn() }) as unknown as ReturnType<
             RoomWiringContext["state"]["getClient"]
           >,
         getMesh: () => activeMesh as unknown as ReturnType<RoomWiringContext["state"]["getMesh"]>,
@@ -787,7 +787,7 @@ describe("room-wiring recent rooms integration", () => {
     };
     const handlers = buildSignalingHandlers(ctx, "RSMN2345", h.session.joinGeneration, () => undefined);
 
-    // 1. In-place resume (same selfId): setSharing(true) runs first, existing peers reconcile BEFORE newly joined peers are added (no double-PC churn)
+    // 1. In-place resume (same selfId): syncSharing(true) runs first, existing peers reconcile BEFORE newly joined peers are added (no double-PC churn)
     handlers.onWelcome(
       "self-1",
       [
@@ -798,7 +798,7 @@ describe("room-wiring recent rooms integration", () => {
       { host: true, locked: false },
     );
     expect(callOrder).toEqual([
-      "setSharing:true",
+      "syncSharing:true",
       "setMemberSharing:peer-b:true",
       "reconcileAfterResume",
       "addMember:peer-c",

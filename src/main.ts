@@ -269,7 +269,7 @@ function leaveRoom(): void {
   for (const timer of peerLeftTimers.values()) clearTimeout(timer);
   peerLeftTimers.clear();
   health.stop();
-  if (share.capture) client?.setSharing(false);
+  if (share.capture) client?.syncSharing(false);
   share.forceStop();
   client?.close();
   client = null;
