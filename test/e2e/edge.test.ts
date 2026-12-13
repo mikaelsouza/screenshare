@@ -702,6 +702,171 @@ await describe("edge cases in a real browser", { concurrency: 1 }, async () => {
     }
   });
 
+  await it("keeps header controls unobstructed when status warnings and locked indicator appear across viewports", async () => {
+    const viewports: Array<[number, number]> = [
+      [1024, 768],
+      [900, 600],
+      [800, 600],
+      [680, 800],
+      [500, 720],
+      [390, 844],
+    ];
+    try {
+      // Trigger a cross-platform warning status via clipboard denial, then lock the room
+      // so #status and the longest #roster-btn label ("… · Locked ▾") appear together.
+      await host.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: { writeText: () => Promise.reject(new Error("clipboard denied")) },
+        });
+        Object.defineProperty(document, "execCommand", {
+          configurable: true,
+          value: () => false,
+        });
+      });
+      await host.click("#invite-copy-link");
+      await waitFor(
+        host,
+        () => {
+          const st = document.getElementById("status");
+          return Boolean(st && !st.hidden && st.dataset["kind"] === "warn");
+        },
+        { label: "warning #status banner to appear" },
+      );
+      if (await host.evaluate(() => document.getElementById("invite-menu")?.hidden === false)) {
+        await host.click("#invite-btn");
+      }
+
+      await openRoster(host);
+      await host.click("#lock-btn");
+      await waitFor(host, () => (document.getElementById("roster-btn")?.textContent ?? "").includes("Locked"), {
+        label: "header roster button to include Locked indicator",
+      });
+      await host.click("#roster-btn");
+
+      for (const [width, height] of viewports) {
+        await host.setViewportSize({ width, height });
+        const check = await host.evaluate(() => {
+          const ids = ["brand-home", "status", "invite-copy-link", "invite-btn", "roster-btn", "chat-btn"];
+          const rects: Array<{ id: string; left: number; top: number; right: number; bottom: number; width: number; height: number }> = [];
+          for (const id of ids) {
+            const el = document.getElementById(id);
+            if (!el || el.hidden) continue;
+            const r = el.getBoundingClientRect();
+            rects.push({ id, left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height });
+          }
+          const overlaps: string[] = [];
+          for (let i = 0; i < rects.length; i++) {
+            for (let j = i + 1; j < rects.length; j++) {
+              const a = rects[i]!;
+              const b = rects[j]!;
+              const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+              const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (ox > 1 && oy > 1) overlaps.push(`${a.id} x ${b.id}`);
+            }
+          }
+          const blocked: string[] = [];
+          for (const id of ["brand-home", "invite-btn", "roster-btn", "chat-btn"]) {
+            const el = document.getElementById(id);
+            if (!el || el.hidden) continue;
+            const r = el.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+            if (!hit || (hit !== el && !el.contains(hit))) {
+              blocked.push(`${id} hit=${hit?.id || hit?.tagName || "null"}`);
+            }
+          }
+          const headerRect = document.querySelector("header.app-bar")?.getBoundingClientRect();
+          const statusRect = document.getElementById("status")?.getBoundingClientRect();
+          return {
+            headerHeight: Math.round(headerRect?.height ?? 0),
+            headerBottom: headerRect?.bottom ?? 0,
+            statusTop: statusRect?.top ?? 0,
+            statusWidth: Math.round(statusRect?.width ?? 0),
+            statusHidden: Boolean(document.getElementById("status")?.hidden),
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            overlaps,
+            blocked,
+          };
+        });
+
+        assert.equal(check.headerHeight, 52, `header height at ${String(width)}x${String(height)}`);
+        assert.equal(check.statusHidden, false, `#status should remain visible at ${String(width)}x${String(height)}`);
+        assert.ok(
+          check.scrollWidth <= check.innerWidth,
+          `horizontal overflow at ${String(width)}x${String(height)}: ${String(check.scrollWidth)} > ${String(check.innerWidth)}`,
+        );
+        assert.deepEqual(check.overlaps, [], `header overlaps at ${String(width)}x${String(height)}`);
+        assert.deepEqual(check.blocked, [], `blocked header buttons at ${String(width)}x${String(height)}`);
+        if (width <= 680) {
+          assert.ok(
+            check.statusTop >= check.headerBottom,
+            `#status should float below header at ${String(width)}x${String(height)} (top=${String(check.statusTop)}, headerBottom=${String(check.headerBottom)})`,
+          );
+          assert.ok(
+            check.statusWidth >= width - 40,
+            `#status should stay legible at ${String(width)}x${String(height)}, got width ${String(check.statusWidth)}`,
+          );
+        } else {
+          assert.ok(
+            check.statusWidth >= 40,
+            `#status should remain readable in desktop header at ${String(width)}x${String(height)}, got width ${String(check.statusWidth)}`,
+          );
+        }
+      }
+
+      // At 390x844, overlays (#roster and #chat-panel) must stack above the floating #status banner.
+      await openRoster(host);
+      const rosterAboveStatus = await host.evaluate(() => {
+        const statusZ = Number(getComputedStyle(document.getElementById("status")!).zIndex) || 0;
+        const rosterZ = Number(getComputedStyle(document.getElementById("roster")!).zIndex) || 0;
+        const r = document.getElementById("roster")!.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + 20);
+        return { rosterZ, statusZ, hitInsideRoster: Boolean(hit && document.getElementById("roster")!.contains(hit)) };
+      });
+      assert.ok(rosterAboveStatus.rosterZ > rosterAboveStatus.statusZ, "roster popover must stack above mobile #status");
+      assert.equal(rosterAboveStatus.hitInsideRoster, true, "roster popover must receive pointer events over #status");
+      await host.click("#roster-btn");
+
+      await host.click("#chat-btn");
+      await waitFor(host, () => document.getElementById("chat-panel")?.hidden === false, {
+        label: "mobile chat panel to open",
+      });
+      const chatAboveStatus = await host.evaluate(() => {
+        const statusZ = Number(getComputedStyle(document.getElementById("status")!).zIndex) || 0;
+        const chatZ = Number(getComputedStyle(document.getElementById("chat-panel")!).zIndex) || 0;
+        const r = document.getElementById("chat-panel")!.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + 20);
+        return { chatZ, statusZ, hitInsideChat: Boolean(hit && document.getElementById("chat-panel")!.contains(hit)) };
+      });
+      assert.ok(chatAboveStatus.chatZ > chatAboveStatus.statusZ, "mobile chat panel must stack above #status");
+      assert.equal(chatAboveStatus.hitInsideChat, true, "mobile chat panel must receive pointer events over #status");
+      await host.click("#chat-close");
+    } finally {
+      await host.setViewportSize({ width: 1280, height: 720 });
+      await host.evaluate(() => {
+        Reflect.deleteProperty(navigator, "clipboard");
+        Reflect.deleteProperty(document, "execCommand");
+      });
+      if (await host.evaluate(() => document.getElementById("chat-panel")?.hidden === false)) {
+        await host.click("#chat-close");
+      }
+      if (await host.evaluate(() => document.getElementById("invite-menu")?.hidden === false)) {
+        await host.click("#invite-btn");
+      }
+      await openRoster(host);
+      if ((await host.textContent("#lock-btn")) === "Unlock room") {
+        await host.click("#lock-btn");
+        await waitFor(host, () => document.getElementById("lock-btn")?.textContent === "Lock room", {
+          label: "room unlocked after header layout test",
+        });
+      }
+      if (await host.evaluate(() => document.getElementById("roster")?.hidden === false)) {
+        await host.click("#roster-btn");
+      }
+    }
+  });
+
   await it("returns to the lobby when clicking the top-left Screenshare brand title", async () => {
     assert.equal(
       await host.evaluate(() => (document.getElementById("brand-home") as HTMLButtonElement | null)?.disabled),
