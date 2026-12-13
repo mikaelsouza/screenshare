@@ -788,4 +788,66 @@ void describe("multi-sharer recovery (real Chrome E2E)", () => {
       await closeAll();
     }
   });
+
+  void it("recovers a viewer stuck in asymmetric ICE disconnected/connecting without a WebSocket drop", async () => {
+    const { peers, closeAll } = await openRoom(["alice", "dave", "bob"]);
+    const [alice, dave, bob] = peers as [TestPeer, TestPeer, TestPeer];
+    try {
+      await startShare(alice);
+      await startShare(dave);
+      await assertAllSeeSharers(peers, [alice, dave], "viewer-disconnected-init");
+
+      const beforeBob = await bob.page.evaluate(() => {
+        const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+        return {
+          origSelfId: ctrl?.getStats().welcomeSelfIds.at(-1) ?? null,
+          welcomes: ctrl?.getStats().welcomeSelfIds.length ?? 0,
+        };
+      });
+      assert.ok(beforeBob.origSelfId !== null, "expected Bob initial welcome selfId");
+
+      // Simulate asymmetric ICE "disconnected" -> "connecting" flapping on Bob's first PC ONLY
+      // while WebSocket stays open and sharers still see "connected".
+      await bob.page.evaluate(() => {
+        const pc = window.__pcs.find((p) => p.signalingState !== "closed");
+        if (!pc) throw new Error("expected open PC on Bob");
+        let fakeState: RTCPeerConnectionState = "disconnected";
+        Object.defineProperty(pc, "connectionState", { configurable: true, get: () => fakeState });
+        pc.dispatchEvent(new Event("connectionstatechange"));
+        setTimeout(() => {
+          if (pc.signalingState === "closed") return;
+          fakeState = "connecting";
+          pc.dispatchEvent(new Event("connectionstatechange"));
+        }, 4_500);
+      });
+
+      // Wait for bounded 10.5s viewer-disconnected recovery to issue a fresh welcome selfId
+      const deadline = Date.now() + 20_000;
+      let recovered: WsTestStats | null = null;
+      while (Date.now() < deadline) {
+        const stats = await bob.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          return ctrl ? ctrl.getStats() : null;
+        });
+        if (stats && stats.welcomeSelfIds.length > beforeBob.welcomes) {
+          recovered = stats;
+          break;
+        }
+        await sleep(250);
+      }
+      assert.ok(recovered !== null, "Bob did not auto-recover from asymmetric disconnected/connecting stall");
+      assert.notEqual(
+        recovered.welcomeSelfIds.at(-1),
+        beforeBob.origSelfId,
+        "expected bounded viewer recovery to reconnect with a fresh selfId",
+      );
+      assert.deepEqual(recovered.errorCodes, [], `unexpected Bob signaling errors: ${recovered.errorCodes.join(",")}`);
+
+      // Both Alice and Dave streams must resume decoding live frames on Bob
+      await assertAllSeeSharers(peers, [alice, dave], "viewer-disconnected-recovered", 15_000);
+    } finally {
+      await closeAll();
+    }
+  });
 });
+

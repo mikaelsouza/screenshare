@@ -4071,7 +4071,8 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       mesh.setMemberSharing("bob", true);
       expect(cb.onRemoteStream).toHaveBeenCalledWith("bob", videoStream);
 
-      // 8. detachCapture while remote is STILL sharing keeps pc2 open AND cancels its active stall watchdog timer!
+      // 8. detachCapture while remote is STILL sharing keeps pc2 open, cancels sharer restartIce,
+      //    and transitions to the bounded 10.5s viewer-disconnected watchdog (replaced back on re-attach)!
       await vi.advanceTimersByTimeAsync(10);
       pc2.connectionState = "disconnected";
       pc2.signalingState = "stable";
@@ -4079,7 +4080,7 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       expect(vi.getTimerCount()).toBe(1);
       await mesh.setCapture(null);
       expect(pc2.closed).toBe(false);
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(1);
       const restartsBefore = pc2.restartIceCalls;
       await vi.advanceTimersByTimeAsync(10_000);
       expect(pc2.restartIceCalls).toBe(restartsBefore);
@@ -4887,6 +4888,220 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
       vi.useRealTimers();
     }
   });
+
+  it("recovers viewers from asymmetric disconnected/connecting/new/closed links, unpaired mutual-share detach, stale viewer offers, and polite stagger updates", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. Viewer disconnected/connecting/new without WS drop fires onViewerLinkFailed at exact 10,500ms;
+      //    unexpected connectionState="closed" routes through recoverDeadLink (single close + 5.5s missing timer)
+      const onViewerLinkFailed = vi.fn();
+      const onConn = vi.fn();
+      const onGone = vi.fn();
+      const viewer = new Mesh("viewer", { ...opts }, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone: onGone,
+        onConnectionState: onConn,
+        onViewerLinkFailed,
+      });
+      viewer.addMember("sharer", true);
+      await viewer.handleSignal("sharer", { k: "offer", sdp: sdpWithSid("disc-1", 3, true) });
+      const pc1 = viewer.getConnection("sharer") as unknown as FakeRTCPeerConnection;
+      pc1.connectionState = "connected";
+      pc1.onconnectionstatechange?.();
+
+      pc1.connectionState = "disconnected";
+      pc1.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(5_000);
+      pc1.connectionState = "connecting";
+      pc1.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(5_499);
+      expect(onViewerLinkFailed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onViewerLinkFailed).toHaveBeenCalledTimes(1);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer");
+
+      // Incoming offer resets viewer-disconnected; unexpected connectionState="closed" triggers recoverDeadLink once
+      onViewerLinkFailed.mockClear();
+      onConn.mockClear();
+      onGone.mockClear();
+      await viewer.handleSignal("sharer", { k: "offer", sdp: sdpWithSid("disc-1", 3, true) });
+      pc1.connectionState = "closed";
+      pc1.onconnectionstatechange?.();
+      expect(pc1.closed).toBe(true);
+      expect(onConn).toHaveBeenCalledTimes(1);
+      expect(onConn).toHaveBeenCalledWith("sharer", "closed");
+      expect(onGone).toHaveBeenCalledWith("sharer");
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(onViewerLinkFailed).toHaveBeenCalledWith("sharer");
+
+      // 2. Mutual-share setCapture(null) with unpaired link (!hasRemoteDescription) and stale have-local-offer on failed
+      const onFailed2 = vi.fn();
+      const peer = new Mesh("zoe", { ...opts }, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone: vi.fn(),
+        onConnectionState: vi.fn(),
+        onViewerLinkFailed: onFailed2,
+      });
+      peer.addMember("bob", true);
+      await peer.setCapture(makeCapture());
+      const pc2 = peer.getConnection("bob") as unknown as FakeRTCPeerConnection;
+      pc2.signalingState = "have-local-offer";
+      await peer.setCapture(null);
+      pc2.connectionState = "failed";
+      pc2.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pc2.signalingState).toBe("stable");
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onFailed2).toHaveBeenCalledWith("bob");
+
+      // Cancelled setCapture(cap) -> setCapture(null) during pending attach clears prior viewerFailedFired
+      onFailed2.mockClear();
+      let resolveSetParams!: () => void;
+      pc2.senders[0]!.setParameters = () => new Promise<void>((r) => { resolveSetParams = r; });
+      const pendingAttach = peer.setCapture(makeCapture());
+      await vi.advanceTimersByTimeAsync(0);
+      const pendingStop = peer.setCapture(null);
+      resolveSetParams();
+      await Promise.all([pendingAttach, pendingStop]);
+      pc2.connectionState = "failed";
+      pc2.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onFailed2).toHaveBeenCalledWith("bob");
+
+      // 3. setMemberSharing(false) shortens polite connect watchdog 5.5s -> 4.0s;
+      //    setMemberSharing(true) lengthens 4.0s -> 5.5s
+      const polite = new Mesh("alice", { ...opts }, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone: vi.fn(),
+        onConnectionState: vi.fn(),
+      });
+      polite.addMember("bob", true);
+      await polite.setCapture(makeCapture());
+      await polite.handleSignal("bob", { k: "offer", sdp: sdpWithSid("pol-1", 3, true) });
+      const pc3 = polite.getConnection("bob") as unknown as FakeRTCPeerConnection;
+      const restartSpy = vi.spyOn(pc3, "restartIce");
+      pc3.connectionState = "disconnected";
+      pc3.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(1_000);
+      polite.setMemberSharing("bob", false);
+      await vi.advanceTimersByTimeAsync(2_999);
+      expect(restartSpy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(restartSpy).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1); // flush retryOffer() -> have-local-offer
+      await polite.handleSignal("bob", { k: "answer", sdp: sdpWithSid("pol-1", 3, true) });
+
+      pc3.connectionState = "connected";
+      pc3.onconnectionstatechange?.();
+      pc3.connectionState = "disconnected";
+      pc3.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(1_000);
+      polite.setMemberSharing("bob", true);
+      await vi.advanceTimersByTimeAsync(4_499);
+      expect(restartSpy).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(restartSpy).toHaveBeenCalledTimes(2);
+
+      // 4. Pre-armed viewer-failed timer is cleared synchronously by attachCapture() so a rejected
+      //    attach -> setCapture(null) never poisons viewerFailedFired; double setCapture(null) preserves it
+      const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const onFailed4 = vi.fn();
+      const onConn4 = vi.fn();
+      const m4 = new Mesh("alice", { ...opts }, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone: vi.fn(),
+        onConnectionState: onConn4,
+        onViewerLinkFailed: onFailed4,
+      });
+      m4.addMember("bob", true);
+      await m4.handleSignal("bob", { k: "offer", sdp: sdpWithSid("m4-1", 3, true) });
+      const pc4 = m4.getConnection("bob") as unknown as FakeRTCPeerConnection;
+      pc4.connectionState = "failed";
+      pc4.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(2_400);
+      let rejectAttach!: (e: Error) => void;
+      const origAddTx = pc4.addTransceiver.bind(pc4);
+      pc4.addTransceiver = (tOrK, init) => {
+        const tx = origAddTx(tOrK, init);
+        if (typeof tOrK !== "string" && tOrK.kind === "video") {
+          let first = true;
+          tx.sender.setParameters = () => {
+            if (first) {
+              first = false;
+              return new Promise<void>((_r, rej) => { rejectAttach = rej; });
+            }
+            return Promise.reject(new Error("enc-fail"));
+          };
+        }
+        return tx;
+      };
+      const attachErr = m4.setCapture(makeCapture()).catch(() => {});
+      await vi.advanceTimersByTimeAsync(200); // past original 2,500ms deadline — must NOT have fired!
+      expect(onFailed4).not.toHaveBeenCalled();
+      rejectAttach(new Error("enc-fail"));
+      await attachErr;
+      await m4.setCapture(null);
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onFailed4).toHaveBeenCalledTimes(1);
+
+      // Idempotent double setCapture(null) while viewerFailedFired===true must NOT reset it
+      await m4.setCapture(null);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(onFailed4).toHaveBeenCalledTimes(1);
+
+      // Completing a full share -> setCapture(null) DOES reset viewerFailedFired via isSending===true
+      pc4.senders[0]!.setParameters = async () => {};
+      await m4.setCapture(makeCapture());
+      await m4.setCapture(null);
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onFailed4).toHaveBeenCalledTimes(2);
+
+      // Retained onconnectionstatechange invoked after link close is ignored
+      const retainedHandler = pc4.onconnectionstatechange;
+      onConn4.mockClear();
+      m4.close();
+      retainedHandler?.();
+      expect(onConn4).not.toHaveBeenCalled();
+
+      // 5. commitLocalOffer stale rollback calls syncWatchdog so detached viewer does not stall in offer mode
+      const onFailed5 = vi.fn();
+      const m5 = new Mesh("zoe", { ...opts }, () => {}, {
+        onRemoteStream: vi.fn(),
+        onRemoteStreamGone: vi.fn(),
+        onConnectionState: vi.fn(),
+        onViewerLinkFailed: onFailed5,
+      });
+      m5.addMember("bob", true);
+      await m5.handleSignal("bob", { k: "offer", sdp: sdpWithSid("m5-1", 3, true) });
+      await m5.setCapture(makeCapture());
+      const pc5 = m5.getConnection("bob") as unknown as FakeRTCPeerConnection;
+      pc5.connectionState = "failed";
+      let releaseSetLocal!: () => void;
+      const origSetLocal = pc5.setLocalDescription.bind(pc5);
+      pc5.setLocalDescription = async (desc: RTCSessionDescriptionInit) => {
+        await origSetLocal(desc);
+        if (desc.type === "offer") await new Promise<void>((r) => { releaseSetLocal = r; });
+      };
+      pc5.onnegotiationneeded?.();
+      await vi.advanceTimersByTimeAsync(0);
+      const stop5 = m5.setCapture(null);
+      releaseSetLocal();
+      await stop5;
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(onFailed5).toHaveBeenCalledWith("bob");
+
+      errSpy.mockRestore();
+      viewer.close();
+      peer.close();
+      polite.close();
+      m5.close();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
+
 
 

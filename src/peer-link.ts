@@ -14,6 +14,7 @@ export interface LinkBudgetHooks {
   getActiveViewerCount: () => number;
   onRemoteViewingChange: (want: boolean) => void;
   isRemoteSharing: () => boolean;
+  isLocalSharing?: () => boolean;
   onRemoteClosed: () => void;
   onStalled: () => void;
   onViewerFailed: () => void;
@@ -104,7 +105,7 @@ export class PeerLink {
         else this.retryUnansweredOffer();
       },
       onViewerFailed: () => {
-        if (!this.isClosed() && !this.isSending) this.budget.onViewerFailed();
+        if (!this.isClosed() && !this.isSending && !this.budget.isLocalSharing?.()) this.budget.onViewerFailed();
       },
     });
     this.pc = new RTCPeerConnection({ iceServers: opts.iceServers, bundlePolicy: "max-bundle", rtcpMuxPolicy: "require" });
@@ -115,7 +116,9 @@ export class PeerLink {
       this.send({ k: "ice", candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment } });
     };
     this.pc.onconnectionstatechange = () => {
+      if (this.closed) return;
       const reported = this.pc.connectionState;
+      if (reported === "closed") { this.budget.onRemoteClosed(); return; }
       try {
         this.cb.onConnectionState(this.peerId, reported);
       } finally {
@@ -123,7 +126,10 @@ export class PeerLink {
           // A network change (Wi-Fi to Ethernet, a VPN) can kill the path a link chose.
           // Only the active sharer restarts ICE via SDP offer; viewers wait briefly via
           // LinkStallWatchdog and escalate to room-level recovery if the sharer never offers.
-          if (reported === "failed" && this.pc.connectionState === "failed" && this.isSending) this.pc.restartIce();
+          if (reported === "failed" && this.pc.connectionState === "failed") {
+            if (this.isSending) this.pc.restartIce();
+            else this.retryUnansweredOffer();
+          }
           this.syncWatchdog();
         }
       }
@@ -163,7 +169,7 @@ export class PeerLink {
     offer.sdp = mungeSdp(offer.sdp ?? "", this.startBitrateKbps());
     await this.pc.setLocalDescription(offer);
     if (this.isClosed()) return;
-    if (wasSending && this.isStale(gen)) { this.offerPending = true; await this.rollbackLocalOffer(); return; }
+    if (wasSending && this.isStale(gen)) { this.offerPending = true; await this.rollbackLocalOffer(); this.syncWatchdog(); return; }
     const sdp = this.pc.localDescription?.sdp;
     if (sdp) this.send({ k: "offer", sdp });
     this.syncWatchdog();
@@ -204,10 +210,11 @@ export class PeerLink {
     void this.negotiate();
   }
 
-  private syncWatchdog(): void {
+  syncWatchdog(): void {
     this.watchdog.sync({
       closed: this.isClosed(),
       isSending: this.isSending,
+      localSharing: this.budget.isLocalSharing?.() === true,
       polite: this.polite,
       remoteSharing: this.budget.isRemoteSharing(),
       connectionState: this.pc.connectionState,
@@ -423,6 +430,7 @@ export class PeerLink {
     const gen = ++this.captureGeneration;
     this.activeAttachGen = gen;
     this.attachingCount++;
+    this.syncWatchdog();
     if (ensureControl) this.ensureControlChannel();
     return Promise.race([
       this.enqueueMedia(() => this.runAttachCapture(capture, gen)),
@@ -526,10 +534,12 @@ export class PeerLink {
   }
 
   detachCapture(): Promise<void> {
+    const wasActive = this.isSending || this.activeAttachGen !== null;
     this.captureGeneration++;
     this.activeAttachGen = null;
     this.isSending = false;
     this.controlChannel.resetRemoteViewing();
+    if (wasActive) this.watchdog.resetViewerRecovery(false);
     this.syncWatchdog();
     return Promise.race([
       this.enqueueMedia(() => this.runDetachCapture()),
