@@ -234,8 +234,8 @@ export class LinkStallWatchdog {
       if (firedMode === "offer") {
         if (this.offerRetries === 0) {
           this.offerRetries = 1;
-          this.cb.onOfferTimeout();
           this.arm("offer", OFFER_TIMEOUT_MS);
+          this.cb.onOfferTimeout();
           return;
         }
         this.offerRetries = 2;
@@ -244,8 +244,8 @@ export class LinkStallWatchdog {
       }
       if (this.recoveryStep === 0) {
         this.recoveryStep = 1;
-        this.cb.onRestartIce();
         this.arm("connect", CONNECT_STALL_MS);
+        this.cb.onRestartIce();
         return;
       }
       this.recoveryStep = 2;

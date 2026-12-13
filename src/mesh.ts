@@ -37,6 +37,7 @@ export class Mesh {
   private readonly links = new Map<PeerId, PeerLink>();
   private capture: CaptureResult | null = null;
   private captureSeq = 0;
+  private closed = false;
   /**
    * Everyone else in the room, and whether they are sharing.
    *
@@ -147,10 +148,7 @@ export class Mesh {
   private onLinkConnected(peerId: PeerId): void {
     const tracker = this.replaceState.get(peerId);
     if (!tracker) return;
-    if (tracker.timer) {
-      clearTimeout(tracker.timer);
-      tracker.timer = null;
-    }
+    this.clearReplaceTimer(peerId);
     tracker.consecutive = 0;
   }
 
@@ -166,44 +164,49 @@ export class Mesh {
     if (this.links.get(peerId) === link) this.links.delete(peerId);
   }
 
-  private recreateLinkForCapture(peerId: PeerId): void {
-    if (!this.members.has(peerId) || this.capture === null || this.links.has(peerId)) return;
-    this.addPeer(peerId);
+  private canRecreateLink(peerId: PeerId): boolean {
+    return !this.closed && this.members.has(peerId) && this.capture !== null && !this.links.has(peerId);
   }
 
-  private consumeReplaceBudget(peerId: PeerId): { allowed: boolean; delayMs: number } {
+  private consumeReplaceBudget(peerId: PeerId): { allowed: boolean; delayMs: number; tracker: ReplaceTracker } {
     const now = Date.now();
     const prev = this.replaceState.get(peerId);
     const inWindow = prev !== undefined && now - prev.windowStart < REPLACE_WINDOW_MS;
+    if (inWindow && prev.windowCount >= MAX_AUTO_REPLACEMENTS) {
+      return { allowed: false, delayMs: Math.max(1, REPLACE_WINDOW_MS - (now - prev.windowStart)), tracker: prev };
+    }
     const windowCount = inWindow ? prev.windowCount : 0;
     const windowStart = inWindow ? prev.windowStart : now;
     const consecutive = inWindow ? prev.consecutive : 0;
-    if (windowCount >= MAX_AUTO_REPLACEMENTS) return { allowed: false, delayMs: 0 };
     const delayMs = consecutive === 0 ? 0 : Math.min(4_000, 500 * (2 ** (consecutive - 1)));
-    this.replaceState.set(peerId, {
+    const tracker: ReplaceTracker = {
       windowCount: windowCount + 1,
       windowStart,
       consecutive: consecutive + 1,
       timer: prev?.timer ?? null,
-    });
-    return { allowed: true, delayMs };
+    };
+    this.replaceState.set(peerId, tracker);
+    return { allowed: true, delayMs, tracker };
+  }
+
+  private scheduleReplaceTimer(peerId: PeerId, tracker: ReplaceTracker, delayMs: number, retryBudget: boolean): void {
+    tracker.timer = setTimeout(() => {
+      tracker.timer = null;
+      if (!this.canRecreateLink(peerId)) return;
+      if (retryBudget) this.scheduleLinkReplacement(peerId);
+      else this.addPeer(peerId);
+    }, delayMs);
   }
 
   private scheduleLinkReplacement(peerId: PeerId): void {
-    const existingTracker = this.replaceState.get(peerId);
-    if (existingTracker?.timer) return;
-    const budget = this.consumeReplaceBudget(peerId);
-    if (!budget.allowed) return;
-    if (budget.delayMs === 0) {
-      this.recreateLinkForCapture(peerId);
+    if (!this.canRecreateLink(peerId) || this.replaceState.get(peerId)?.timer) return;
+    const { allowed, delayMs, tracker } = this.consumeReplaceBudget(peerId);
+    if (!allowed) {
+      this.scheduleReplaceTimer(peerId, tracker, delayMs, true);
       return;
     }
-    const tracker = this.replaceState.get(peerId);
-    if (!tracker) return;
-    tracker.timer = setTimeout(() => {
-      tracker.timer = null;
-      this.recreateLinkForCapture(peerId);
-    }, budget.delayMs);
+    if (delayMs === 0) this.addPeer(peerId);
+    else this.scheduleReplaceTimer(peerId, tracker, delayMs, false);
   }
 
   private handleRemoteClosed(peerId: PeerId, link: PeerLink): void {
@@ -261,7 +264,7 @@ export class Mesh {
     if (!link) return;
     this.closeAndRetireLink(peerId, link);
     this.cb.onRemoteStreamGone(peerId);
-    if (this.capture !== null && this.links.size > 0) this.syncSendingBudgets();
+    this.syncSendingBudgets();
   }
 
   private activeViewerCount(): number {
@@ -329,19 +332,14 @@ export class Mesh {
     const existing = this.links.get(from);
     if (!existing) {
       if (!this.wantsLink(from)) return;
-      if (isRenegotiationOffer) {
-        if (this.capture !== null) this.scheduleLinkReplacement(from);
-        return;
-      }
+      if (isRenegotiationOffer) { this.scheduleLinkReplacement(from); return; }
       await this.replaceLinkForOffer(from, sdp);
       return;
     }
     const currentSid = existing.getRemoteSessionId();
     if (currentSid === null) {
       if (isRenegotiationOffer) return;
-      if ((await existing.handleSignal({ k: "offer", sdp })) === "incompatible-offer") {
-        await this.handleIncompatibleOffer(from, existing, sdp);
-      }
+      if (await existing.handleSignal({ k: "offer", sdp })) await this.handleIncompatibleOffer(from, existing, sdp);
       return;
     }
     if (incomingSid !== null && incomingSid !== currentSid) {
@@ -349,9 +347,7 @@ export class Mesh {
       await this.replaceLinkForOffer(from, sdp);
       return;
     }
-    if ((await existing.handleSignal({ k: "offer", sdp })) === "incompatible-offer") {
-      await this.handleIncompatibleOffer(from, existing, sdp);
-    }
+    if (await existing.handleSignal({ k: "offer", sdp })) await this.handleIncompatibleOffer(from, existing, sdp);
   }
 
   private handleMismatchedAnswerSid(from: PeerId, existing: PeerLink, incomingSid: string): void {
@@ -391,8 +387,9 @@ export class Mesh {
   }
 
   private enqueuePeerSignal(from: PeerId, op: () => Promise<void>): Promise<void> {
+    if (this.closed) return Promise.resolve();
     const prev = this.peerSignalQueues.get(from);
-    const run = prev === undefined ? op() : prev.then(op);
+    const run = prev === undefined ? op() : prev.then(() => (this.closed ? undefined : op()));
     const settled = run.catch(() => {});
     this.peerSignalQueues.set(from, settled);
     void settled.then(() => {
@@ -558,6 +555,7 @@ export class Mesh {
   }
 
   close(): void {
+    this.closed = true;
     for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
     this.retiredRemoteSids.clear();
     this.peerSignalQueues.clear();

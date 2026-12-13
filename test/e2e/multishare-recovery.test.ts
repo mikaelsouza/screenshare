@@ -17,19 +17,37 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 let server: ServerHandle | undefined;
 let browser: Browser | undefined;
 
+interface WsTestStats {
+  socketCount: number;
+  welcomeSelfIds: string[];
+}
+
 interface WsTestControl {
-  dropWebSocket: (ms: number) => void;
+  dropWebSocket: (ms: number) => number;
   setWsDelayMs: (ms: number) => void;
+  getStats: () => WsTestStats;
 }
 
 const INSTALL_WS_CONTROLS = (): void => {
   const sockets: WebSocket[] = [];
+  const welcomeSelfIds: string[] = [];
   let blockUntil = 0;
   let delayMs = 0;
   const NativeWS = window.WebSocket;
   const WrappedWS = function (this: WebSocket, url: string | URL, protocols?: string | string[]) {
     const ws = protocols !== undefined ? new NativeWS(url, protocols) : new NativeWS(url);
     sockets.push(ws);
+    ws.addEventListener("message", (ev) => {
+      if (typeof ev.data !== "string") return;
+      try {
+        const parsed = JSON.parse(ev.data) as { t?: unknown; selfId?: unknown };
+        if (parsed.t === "welcome" && typeof parsed.selfId === "string") {
+          welcomeSelfIds.push(parsed.selfId);
+        }
+      } catch {
+        /* ignore non-JSON frames */
+      }
+    });
     if (Date.now() < blockUntil) {
       queueMicrotask(() => {
         try {
@@ -63,8 +81,10 @@ const INSTALL_WS_CONTROLS = (): void => {
   const ctrl: WsTestControl = {
     dropWebSocket: (ms: number) => {
       blockUntil = Date.now() + ms;
+      let closedCount = 0;
       for (const s of sockets) {
         if (s.readyState <= WebSocket.OPEN) {
+          closedCount++;
           try {
             s.close();
           } catch {
@@ -72,10 +92,15 @@ const INSTALL_WS_CONTROLS = (): void => {
           }
         }
       }
+      return closedCount;
     },
     setWsDelayMs: (ms: number) => {
       delayMs = ms;
     },
+    getStats: () => ({
+      socketCount: sockets.length,
+      welcomeSelfIds: [...welcomeSelfIds],
+    }),
   };
   Reflect.set(window, "__wsTestControl", ctrl);
 };
@@ -141,44 +166,91 @@ async function stopShare(peer: TestPeer): Promise<void> {
   if (await isSharing(peer)) await peer.page.click("#share");
 }
 
+interface TileSnapshot {
+  peer: string;
+  label: string;
+  readyState: number;
+  width: number;
+  height: number;
+  trackState: string;
+  trackMuted: boolean;
+  videoUid: string;
+  frames: number;
+}
+
+interface PageSnapshot {
+  tiles: TileSnapshot[];
+  openPcs: Array<{ sig: string; conn: string; ice: string; mLocal: number; mRemote: number }>;
+  csp: string[];
+}
+
+async function readPageSnapshot(peer: TestPeer): Promise<PageSnapshot> {
+  return peer.page.evaluate(() => {
+    const tiles = [...document.querySelectorAll<HTMLElement>(".tile")].map((el) => {
+      const video = el.querySelector<HTMLVideoElement>("video");
+      const stream = video?.srcObject instanceof MediaStream ? video.srcObject : null;
+      const vTrack = stream?.getVideoTracks()[0];
+      if (video && !video.dataset["e2eUid"]) {
+        video.dataset["e2eUid"] = `${Date.now()}-${Math.random()}`;
+      }
+      const frames =
+        typeof video?.getVideoPlaybackQuality === "function"
+          ? video.getVideoPlaybackQuality().totalVideoFrames
+          : 0;
+      return {
+        peer: el.dataset["peer"] ?? "",
+        label: el.querySelector(".tile-label")?.textContent?.trim() ?? "",
+        readyState: video?.readyState ?? 0,
+        width: video?.videoWidth ?? 0,
+        height: video?.videoHeight ?? 0,
+        trackState: vTrack?.readyState ?? "none",
+        trackMuted: vTrack?.muted ?? true,
+        videoUid: video?.dataset["e2eUid"] ?? "",
+        frames,
+      };
+    });
+    const openPcs = window.__pcs
+      .filter((pc) => pc.signalingState !== "closed" && pc.connectionState !== "closed")
+      .map((pc) => ({
+        sig: pc.signalingState,
+        conn: pc.connectionState,
+        ice: pc.iceConnectionState,
+        mLocal: (pc.localDescription?.sdp.match(/^m=/gm) ?? []).length,
+        mRemote: (pc.remoteDescription?.sdp.match(/^m=/gm) ?? []).length,
+      }));
+    return { tiles, openPcs, csp: window.__csp };
+  });
+}
+
 async function assertAllSeeSharers(
   peers: TestPeer[],
   sharers: TestPeer[],
   label: string,
   timeoutMs = 18_000,
 ): Promise<void> {
+  // Capture baseline per-(observer, sharer) video element & frame count at the recovery checkpoint
+  // so a retained frozen frame on an existing tile cannot pass without presenting new frames.
+  const baselines = new Map<string, { videoUid: string; frames: number }>();
+  if (sharers.length > 0) {
+    for (const observer of peers) {
+      const snap = await readPageSnapshot(observer);
+      for (const sharer of sharers) {
+        if (sharer === observer) continue;
+        const tile = snap.tiles.find((t) => t.peer !== "__self" && t.label.startsWith(`${sharer.name} #`));
+        baselines.set(`${observer.name}->${sharer.name}`, {
+          videoUid: tile?.videoUid ?? "",
+          frames: tile?.frames ?? 0,
+        });
+      }
+    }
+  }
+
   const deadline = Date.now() + timeoutMs;
   let lastError = "";
   while (Date.now() < deadline) {
     const problems: string[] = [];
     for (const observer of peers) {
-      const snap = await observer.page.evaluate(() => {
-        const tiles = [...document.querySelectorAll<HTMLElement>(".tile")].map((el) => {
-          const video = el.querySelector<HTMLVideoElement>("video");
-          const stream = video?.srcObject instanceof MediaStream ? video.srcObject : null;
-          const vTrack = stream?.getVideoTracks()[0];
-          return {
-            peer: el.dataset["peer"] ?? "",
-            label: el.querySelector(".tile-label")?.textContent?.trim() ?? "",
-            readyState: video?.readyState ?? 0,
-            width: video?.videoWidth ?? 0,
-            height: video?.videoHeight ?? 0,
-            trackState: vTrack?.readyState ?? "none",
-            trackMuted: vTrack?.muted ?? true,
-          };
-        });
-        const openPcs = window.__pcs
-          .filter((pc) => pc.signalingState !== "closed" && pc.connectionState !== "closed")
-          .map((pc) => ({
-            sig: pc.signalingState,
-            conn: pc.connectionState,
-            ice: pc.iceConnectionState,
-            mLocal: (pc.localDescription?.sdp.match(/^m=/gm) ?? []).length,
-            mRemote: (pc.remoteDescription?.sdp.match(/^m=/gm) ?? []).length,
-          }));
-        return { tiles, openPcs, csp: window.__csp };
-      });
-
+      const snap = await readPageSnapshot(observer);
       assert.deepEqual(snap.csp, [], `${observer.name} had CSP violations: ${snap.csp.join(", ")}`);
       for (const pc of snap.openPcs) {
         if (pc.mLocal > 5 || pc.mRemote > 5) {
@@ -191,6 +263,8 @@ async function assertAllSeeSharers(
       for (const sharer of sharers) {
         if (sharer === observer) continue;
         const tile = snap.tiles.find((t) => t.peer !== "__self" && t.label.startsWith(`${sharer.name} #`));
+        const base = baselines.get(`${observer.name}->${sharer.name}`) ?? { videoUid: "", frames: 0 };
+        const minFrames = tile && tile.videoUid === base.videoUid && base.videoUid !== "" ? base.frames : 0;
         if (!tile) {
           problems.push(`${observer.name} missing tile for ${sharer.name} pcs=${JSON.stringify(snap.openPcs)}`);
         } else if (
@@ -198,10 +272,11 @@ async function assertAllSeeSharers(
           tile.width === 0 ||
           tile.height === 0 ||
           tile.trackState !== "live" ||
-          tile.trackMuted
+          tile.trackMuted ||
+          tile.frames <= minFrames
         ) {
           problems.push(
-            `${observer.name}->${sharer.name} not live (ready=${tile.readyState} ${tile.width}x${tile.height} track=${tile.trackState} muted=${String(tile.trackMuted)}) obsPcs=${JSON.stringify(snap.openPcs)}`,
+            `${observer.name}->${sharer.name} not live (ready=${tile.readyState} ${tile.width}x${tile.height} track=${tile.trackState} muted=${String(tile.trackMuted)} frames=${tile.frames}/${minFrames}) obsPcs=${JSON.stringify(snap.openPcs)}`,
           );
         }
       }
@@ -270,9 +345,13 @@ void describe("multi-sharer recovery (real Chrome E2E)", () => {
     const [alice, bob] = peers as [TestPeer, TestPeer, TestPeer];
     try {
       for (const peer of peers) {
-        await peer.page.evaluate(() => {
-          (Reflect.get(window, "__wsTestControl") as WsTestControl | undefined)?.setWsDelayMs(80);
+        const installed = await peer.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          if (!ctrl) return false;
+          ctrl.setWsDelayMs(80);
+          return true;
         });
+        assert.equal(installed, true, `${peer.name} missing required __wsTestControl hook`);
       }
       await startShare(bob);
       await assertAllSeeSharers(peers, [bob], "abort-bob-init");
@@ -298,10 +377,42 @@ void describe("multi-sharer recovery (real Chrome E2E)", () => {
       await Promise.all([startShare(alice), startShare(bob), startShare(carol)]);
       await assertAllSeeSharers(peers, [alice, bob, carol], "resume-init");
 
-      await alice.page.evaluate(() => {
-        (Reflect.get(window, "__wsTestControl") as WsTestControl | undefined)?.dropWebSocket(10_000);
+      const beforeDrop = await alice.page.evaluate(() => {
+        const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+        if (!ctrl) return null;
+        const stats = ctrl.getStats();
+        const closedCount = ctrl.dropWebSocket(10_000);
+        return { stats, closedCount };
       });
-      await sleep(12_000);
+      assert.ok(beforeDrop !== null, "alice missing required __wsTestControl hook");
+      assert.ok(beforeDrop.closedCount >= 1, "expected dropWebSocket to close an active WebSocket");
+      assert.ok(beforeDrop.stats.welcomeSelfIds.length >= 1, "expected initial welcome selfId for alice");
+      const originalSelfId = beforeDrop.stats.welcomeSelfIds[0]!;
+
+      // Wait until the replacement socket reconnects and receives an in-place welcome with the exact original selfId
+      const resumeDeadline = Date.now() + 25_000;
+      let resumedStats: WsTestStats | null = null;
+      while (Date.now() < resumeDeadline) {
+        const stats = await alice.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          return ctrl ? ctrl.getStats() : null;
+        });
+        assert.ok(stats !== null, "alice lost __wsTestControl hook");
+        if (
+          stats.socketCount > beforeDrop.stats.socketCount &&
+          stats.welcomeSelfIds.length > beforeDrop.stats.welcomeSelfIds.length
+        ) {
+          resumedStats = stats;
+          break;
+        }
+        await sleep(250);
+      }
+      assert.ok(resumedStats !== null, "alice did not receive a replacement WebSocket welcome after outage");
+      assert.equal(
+        resumedStats.welcomeSelfIds.at(-1),
+        originalSelfId,
+        "expected replacement socket welcome to preserve original selfId (in-place resume)",
+      );
 
       await assertAllSeeSharers(peers, [alice, bob, carol], "resume-recovered-still-sharing", 18_000);
 

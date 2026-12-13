@@ -11,8 +11,6 @@ import {
   resolveEffectivePreset, tuneReceiverLatency,
 } from "./quality";
 
-type SignalOutcome = "handled" | "incompatible-offer";
-
 export interface LinkBudgetHooks {
   getActiveViewerCount: () => number;
   onRemoteViewingChange: (want: boolean) => void;
@@ -31,7 +29,6 @@ export class PeerLink {
 
   private makingOffer = false;
   private ignoreOffer = false;
-  private isSettingRemoteAnswerPending = false;
   /** Our offer lost a glare to theirs; offer again once their offer is answered. */
   private offerPending = false;
   /** Bumped whenever a remote offer arrives, so an offer built before it is known stale. */
@@ -229,17 +226,17 @@ export class PeerLink {
     return raced;
   }
 
-  handleSignal(data: SignalData): Promise<"handled" | "incompatible-offer"> {
-    let outcome: SignalOutcome = "handled";
+  handleSignal(data: SignalData): Promise<boolean> {
+    let incompatible = false;
     return this.enqueueSignal(async () => {
-      outcome = await this.runHandleSignal(data);
-    }).then(() => outcome);
+      incompatible = await this.runHandleSignal(data);
+    }).then(() => incompatible);
   }
 
-  private async runHandleSignal(data: SignalData): Promise<SignalOutcome> {
-    if (this.isClosed()) return "handled";
-    if (data.k === "ice") { await this.addIce(data.candidate); return "handled"; }
-    if (data.k === "answer" && this.pc.signalingState !== "have-local-offer") return "handled";
+  private async runHandleSignal(data: SignalData): Promise<boolean> {
+    if (this.isClosed()) return false;
+    if (data.k === "ice") { await this.addIce(data.candidate); return false; }
+    if (data.k === "answer" && this.pc.signalingState !== "have-local-offer") return false;
     return this.applyDescription(data.k, data.sdp);
   }
 
@@ -253,43 +250,49 @@ export class PeerLink {
     if (out) this.send({ k: "answer", sdp: out });
   }
 
-  private async applyRemoteSdp(kind: "offer" | "answer", sdp: string): Promise<void> {
-    this.isSettingRemoteAnswerPending = kind === "answer";
-    await this.pc.setRemoteDescription({ type: kind, sdp: mungeSdp(sdp, this.startBitrateKbps()) });
-    this.isSettingRemoteAnswerPending = false;
+  private async setRemoteSdp(kind: "offer" | "answer", sdp: string): Promise<"ok" | "handled" | "incompatible"> {
+    try {
+      await this.pc.setRemoteDescription({ type: kind, sdp: mungeSdp(sdp, this.startBitrateKbps()) });
+    } catch (err) {
+      if (kind === "offer" && !this.isClosed() && isIncompatibleSdpError(err)) return "incompatible";
+      if (!this.isClosed()) console.error(`[mesh] setDescription(${kind}) failed for ${this.peerId}`, err);
+      return "handled";
+    }
     this.ignoreOffer = false;
-    if (this.isClosed()) return;
-    await this.flushPendingIce();
-    if (this.isClosed()) return;
-    if (kind === "offer") await this.sendAnswer();
-    else this.flushPendingOffer();
-    this.syncWatchdog();
+    if (this.isClosed()) return "handled";
+    this.remoteSessionId ??= parseSdpSessionId(sdp);
+    return "ok";
   }
 
-  private async applyDescription(kind: "offer" | "answer", sdp: string): Promise<SignalOutcome> {
+  private async finishRemoteSdp(kind: "offer" | "answer"): Promise<void> {
+    try {
+      await this.flushPendingIce();
+      if (this.isClosed()) return;
+      if (kind === "offer") await this.sendAnswer();
+      else this.flushPendingOffer();
+      this.syncWatchdog();
+    } catch (err) {
+      if (!this.isClosed()) console.error(`[mesh] answer failed for ${this.peerId}`, err);
+    }
+  }
+
+  private async applyDescription(kind: "offer" | "answer", sdp: string): Promise<boolean> {
     // Standard perfect-negotiation glare handling. Both people hitting "share" at
     // the same instant is exactly the collision this prevents.
-    const readyForOffer = !this.makingOffer && (this.pc.signalingState === "stable" || this.isSettingRemoteAnswerPending);
-    const offerCollision = kind === "offer" && !readyForOffer;
+    const offerCollision = kind === "offer" && (this.makingOffer || this.pc.signalingState !== "stable");
     this.ignoreOffer = !this.polite && offerCollision;
-    if (this.ignoreOffer) { this.pendingIce.clear(); return "handled"; }
+    if (this.ignoreOffer) { this.pendingIce.clear(); return false; }
     // We are polite and theirs wins: setRemoteDescription rolls ours back. Whatever
     // ours carried (our video, say) still needs an offer, so make one after answering
     // rather than trusting Chrome to fire negotiationneeded again.
     if (offerCollision) this.offerPending = true;
 
-    const prevSid = this.remoteSessionId;
-    this.remoteSessionId ??= parseSdpSessionId(sdp);
     if (kind === "offer") { this.remoteOffers++; this.applyingOffer = true; }
     try {
-      await this.applyRemoteSdp(kind, sdp);
-      return "handled";
-    } catch (err) {
-      this.isSettingRemoteAnswerPending = false;
-      this.remoteSessionId = prevSid;
-      if (kind === "offer" && !this.isClosed() && isIncompatibleSdpError(err)) return "incompatible-offer";
-      if (!this.isClosed()) console.error(`[mesh] setDescription(${kind}) failed for ${this.peerId}`, err);
-      return "handled";
+      const status = await this.setRemoteSdp(kind, sdp);
+      if (status !== "ok") return status === "incompatible";
+      await this.finishRemoteSdp(kind);
+      return false;
     } finally {
       if (kind === "offer") { this.applyingOffer = false; this.flushPendingOffer(); }
     }
@@ -345,8 +348,8 @@ export class PeerLink {
   isNegotiatingOffer(): boolean { return this.makingOffer; }
 
   hasControlChannel(): boolean {
-    if (this.control !== null && this.control.readyState !== "closed") return true;
     return (
+      (this.control !== null && this.control.readyState !== "closed") ||
       sdpHasDataChannel(this.pc.localDescription?.sdp ?? "") ||
       sdpHasDataChannel(this.pc.remoteDescription?.sdp ?? "")
     );
@@ -548,9 +551,7 @@ export class PeerLink {
 
   private detachControl(ch: RTCDataChannel | null): void {
     if (!ch) return;
-    ch.onopen = null;
-    ch.onmessage = null;
-    ch.onclose = null;
+    ch.onopen = null; ch.onmessage = null; ch.onclose = null;
     ch.close();
   }
 
@@ -562,7 +563,7 @@ export class PeerLink {
   }
 
   private bindControl(ch: RTCDataChannel, origin: "local" | "remote"): void {
-    if (this.control && this.control !== ch) this.detachControl(this.control);
+    if (this.control && this.control !== ch) { this.controlLimiter.close(); this.detachControl(this.control); }
     this.control = ch;
     this.controlOrigin = origin;
     let opened = ch.readyState === "open";
@@ -613,11 +614,8 @@ export class PeerLink {
     this.watchdog.close();
     this.controlLimiter.close();
     this.detachControl(this.control);
-    this.pc.onnegotiationneeded = null;
-    this.pc.onicecandidate = null;
-    this.pc.ontrack = null;
-    this.pc.ondatachannel = null;
-    this.pc.onconnectionstatechange = null;
+    this.pc.onnegotiationneeded = null; this.pc.onicecandidate = null;
+    this.pc.ontrack = null; this.pc.ondatachannel = null; this.pc.onconnectionstatechange = null;
     this.pc.close();
     this.resolveClosed?.();
   }

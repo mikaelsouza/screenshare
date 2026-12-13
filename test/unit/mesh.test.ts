@@ -118,7 +118,10 @@ class FakeRTCPeerConnection {
     return sender;
   }
 
-  addTransceiver(trackOrKind: MediaStreamTrack | string, _init?: RTCRtpTransceiverInit): RTCRtpTransceiver {
+  transceiverCalls: Array<{ trackOrKind: MediaStreamTrack | string; init: RTCRtpTransceiverInit | undefined }> = [];
+
+  addTransceiver(trackOrKind: MediaStreamTrack | string, init?: RTCRtpTransceiverInit): RTCRtpTransceiver {
+    this.transceiverCalls.push({ trackOrKind, init });
     const sender = this.addTrack(typeof trackOrKind === "string" ? null : trackOrKind);
     return this.transceivers.find((t) => t.sender === sender)!;
   }
@@ -3100,9 +3103,11 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
     expect(FakeRTCPeerConnection.instances).toHaveLength(1);
     expect(pc1.closed).toBe(false);
 
-    // 4. Same session ID (3002) with m=5 renegotiation IS accepted normally
-    await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("3002", 5, true) });
+    // 4. Same session ID (3002) with m=5 renegotiation IS accepted and replaces the prior 3-section SDP
+    const fiveSectionOffer = sdpWithSid("3002", 5, true);
+    await mesh.handleSignal("bob", { k: "offer", sdp: fiveSectionOffer });
     expect(pc1.remoteDescription?.sdp).toContain("o=- 3002");
+    expect((pc1.remoteDescription?.sdp.match(/^m=/gm) ?? []).length).toBe(5);
     mesh.close();
   });
 
@@ -3567,6 +3572,699 @@ describe("Mesh and PeerLink multi-sharer recovery", () => {
     expect(pc2.signalingState).toBe("stable");
     expect(pc2.remoteDescription?.sdp).toContain("o=- 8002");
     mesh.close();
+  });
+
+  it("invalidates queued signals and pending replacement timers on Mesh.close() so no PeerConnection leaks", async () => {
+    vi.useFakeTimers();
+    try {
+      const cb = makeCb();
+      const mesh = new Mesh("alice", opts, () => {}, cb);
+      mesh.addMember("bob", true);
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("9100", 3, true) });
+      const pc1 = FakeRTCPeerConnection.instances[0]!;
+      pc1.setRemoteDescription = () => new Promise<void>(() => {});
+
+      // Queue an in-flight offer and a second queued fresh offer behind it
+      const p1 = mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("9100", 5, true) });
+      const p2 = mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("9101", 3, true) });
+      mesh.close();
+      await Promise.all([p1, p2]);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+
+      // Signals arriving after close() are ignored without allocating new PCs
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("9102", 3, true) });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+
+      // Pending replacement backoff timer is also cancelled by close()
+      const mesh2 = new Mesh("alice", opts, () => {}, cb);
+      mesh2.addMember("bob", false);
+      await mesh2.setCapture(makeCapture());
+      const m2Pc1 = FakeRTCPeerConnection.instances[1]!;
+      m2Pc1.dataChannels[0]!.onclose?.(); // immediate -> m2Pc2
+      const m2Pc2 = FakeRTCPeerConnection.instances[2]!;
+      m2Pc2.dataChannels[0]!.onclose?.(); // armed 500ms timer
+      mesh2.close();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("schedules one post-window recovery retry after replacement budget exhaustion, respects exponential backoff, and cancels timers on state changes", async () => {
+    vi.useFakeTimers();
+    try {
+      const cb = makeCb();
+      const mesh = new Mesh("alice", opts, () => {}, cb);
+      mesh.addMember("bob", false);
+      await mesh.setCapture(makeCapture());
+
+      // Non-connected connectionState change must NOT reset consecutive backoff
+      const pc1 = FakeRTCPeerConnection.instances[0]!;
+      pc1.dataChannels[0]!.onclose?.(); // #1 immediate -> pc2
+      const pc2 = FakeRTCPeerConnection.instances[1]!;
+      pc2.connectionState = "connecting";
+      pc2.onconnectionstatechange?.();
+      pc2.dataChannels[0]!.onclose?.(); // #2 -> 500ms backoff
+      await vi.advanceTimersByTimeAsync(499);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(3);
+
+      // #3 -> 1000ms exponential backoff (500 * 2^1, NOT 500 / 2^1)
+      const pc3 = FakeRTCPeerConnection.instances[2]!;
+      pc3.dataChannels[0]!.onclose?.();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(4);
+
+      // Burn remaining 3 replacements in window (#4, #5, #6) via connected->close so delay stays 0
+      for (let i = 0; i < 3; i++) {
+        const cur = FakeRTCPeerConnection.instances.at(-1)!;
+        cur.connectionState = "connected";
+        cur.onconnectionstatechange?.();
+        cur.dataChannels[0]!.onclose?.();
+      }
+      expect(FakeRTCPeerConnection.instances).toHaveLength(7);
+
+      // 7th close hits budget cap (6/10s) -> closes pc7 and schedules ONE retry at exact 10s window boundary
+      const pc7 = FakeRTCPeerConnection.instances.at(-1)!;
+      pc7.connectionState = "connected";
+      pc7.onconnectionstatechange?.();
+      pc7.dataChannels[0]!.onclose?.();
+      expect(pc7.closed).toBe(true);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(7);
+
+      // Still inside 10s window (elapsed 1500ms + 8499ms = 9999ms) -> no 8th PC yet
+      await vi.advanceTimersByTimeAsync(8_499);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(7);
+      // At exact 10_000ms boundary -> post-window recovery timer fires and allocates pc8!
+      await vi.advanceTimersByTimeAsync(1);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(8);
+
+      // Verify pc8 was created via scheduleLinkReplacement (windowCount=1, consecutive=1),
+      // so closing pc8 arms a 500ms backoff timer instead of replacing immediately!
+      const pc8 = FakeRTCPeerConnection.instances[7]!;
+      pc8.dataChannels[0]!.onclose?.(); // arms 500ms timer
+      expect(FakeRTCPeerConnection.instances).toHaveLength(8);
+      expect(vi.getTimerCount()).toBe(1);
+      // replaceLinkForOffer cancels the pending 500ms backoff timer immediately
+      mesh.setMemberSharing("bob", true);
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("9200", 3, true) });
+      expect(vi.getTimerCount()).toBe(0);
+      const countAfterOffer = FakeRTCPeerConnection.instances.length;
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(countAfterOffer);
+
+      // Verify reconcileAfterResume & reconnectPeerIfUnhealthy cancel pending replacement timers
+      const curPc = FakeRTCPeerConnection.instances.at(-1)!;
+      mesh.setMemberSharing("bob", false);
+      const dcCur = curPc.dataChannels[0] ?? new FakeDataChannel("control");
+      if (!curPc.dataChannels.length) curPc.ondatachannel?.({ channel: dcCur });
+      dcCur.onclose?.(); // arms backoff timer
+      expect(vi.getTimerCount()).toBe(1);
+      mesh.reconcileAfterResume();
+      expect(vi.getTimerCount()).toBe(0);
+
+      FakeRTCPeerConnection.instances.at(-1)!.dataChannels[0]!.onclose?.(); // immediate
+      FakeRTCPeerConnection.instances.at(-1)!.dataChannels[0]!.onclose?.(); // arms 500ms timer
+      expect(vi.getTimerCount()).toBe(1);
+      mesh.reconnectPeerIfUnhealthy("bob");
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Verify scheduled timer does not recreate link if capture stops before deadline
+      FakeRTCPeerConnection.instances.at(-1)!.dataChannels[0]!.onclose?.(); // immediate
+      FakeRTCPeerConnection.instances.at(-1)!.dataChannels[0]!.onclose?.(); // arms 500ms timer
+      const beforeStop = FakeRTCPeerConnection.instances.length;
+      await mesh.setCapture(null);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(beforeStop);
+
+      // Verify removeMember cancels pending replacement timer and prevents recreation
+      await mesh.setCapture(makeCapture());
+      FakeRTCPeerConnection.instances.at(-1)!.dataChannels[0]!.onclose?.(); // immediate
+      FakeRTCPeerConnection.instances.at(-1)!.dataChannels[0]!.onclose?.(); // arms 500ms timer
+      expect(vi.getTimerCount()).toBe(1);
+      const beforeRemove = FakeRTCPeerConnection.instances.length;
+      mesh.removeMember("bob");
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(beforeRemove);
+      mesh.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels superseded channel deferred view callback on control-channel replacement while preserving rate limit and desiredView", async () => {
+    vi.useFakeTimers();
+    try {
+      const cb = makeCb();
+      const mesh = new Mesh("alice", opts, () => {}, cb);
+      mesh.addMember("bob", false);
+      await mesh.setCapture(makeCapture());
+      const pc = FakeRTCPeerConnection.instances[0]!;
+      const oldCh = pc.dataChannels[0]!;
+
+      // Fill the 20-message 1s window on oldCh, then enqueue a deferred want=false on oldCh
+      for (let i = 0; i < 20; i++) {
+        oldCh.onmessage?.({ data: JSON.stringify({ c: "view", want: true }) });
+      }
+      oldCh.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      expect(mesh.isPeerViewing("bob")).toBe(true);
+
+      // Queue outbound desiredView and replace oldCh with incoming remote newCh (alice is polite)
+      mesh.setViewing("bob", false);
+      const newCh = new FakeDataChannel("control");
+      newCh.readyState = "connecting";
+      pc.ondatachannel?.({ channel: newCh });
+      expect(oldCh.readyState).toBe("closed");
+
+      // Advance past oldCh's deferred flush window -> oldCh's want=false MUST NOT have fired!
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(mesh.isPeerViewing("bob")).toBe(true);
+
+      // Opening newCh flushes the preserved outbound desiredView request
+      newCh.readyState = "open";
+      newCh.onopen?.();
+      expect(newCh.sent).toEqual([JSON.stringify({ c: "view", want: false })]);
+
+      // Rate limit on newCh still works and defers excess messages until next window
+      for (let i = 0; i < 20; i++) {
+        newCh.onmessage?.({ data: JSON.stringify({ c: "view", want: true }) });
+      }
+      newCh.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      expect(mesh.isPeerViewing("bob")).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_100);
+      expect(mesh.isPeerViewing("bob")).toBe(false);
+      mesh.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("commits remoteSessionId only after setRemoteDescription succeeds and isolates createAnswer failures from incompatible-offer handling", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const cb = makeCb();
+      const mesh = new Mesh("alice", opts, () => {}, cb);
+      mesh.addMember("bob", true);
+      await mesh.setCapture(makeCapture());
+      const pc1 = FakeRTCPeerConnection.instances[0]!;
+
+      // 1. Non-incompatible setRemoteDescription error logs exact message and does NOT commit SID or replace PC
+      pc1.setRemoteDescription = vi.fn().mockRejectedValueOnce(new Error("syntax-fail"));
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("4300", 3, true) });
+      expect(errSpy).toHaveBeenCalledWith("[mesh] setDescription(offer) failed for bob", expect.any(Error));
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+      expect(pc1.closed).toBe(false);
+
+      // 2. Incompatible error on an ANSWER does NOT return "incompatible-offer" or replace PC
+      const accessErr = new Error("The order of m-lines doesn't match");
+      accessErr.name = "InvalidAccessError";
+      pc1.signalingState = "have-local-offer";
+      pc1.setRemoteDescription = vi.fn().mockRejectedValueOnce(accessErr);
+      await mesh.handleSignal("bob", { k: "answer", sdp: sdpWithSid("4301", 3, true) });
+      expect(errSpy).toHaveBeenCalledWith("[mesh] setDescription(answer) failed for bob", accessErr);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+      expect(pc1.closed).toBe(false);
+
+      // 3. setRemoteDescription succeeds (committing SID 4321), then createAnswer throws InvalidAccessError:
+      //    must NOT rollback remoteSessionId and must NOT trigger incompatible-offer replacement!
+      pc1.signalingState = "stable";
+      pc1.setRemoteDescription = FakeRTCPeerConnection.prototype.setRemoteDescription.bind(pc1);
+      pc1.createAnswer = vi.fn().mockRejectedValueOnce(accessErr);
+      errSpy.mockClear();
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("4321", 3, true) });
+      expect(errSpy).toHaveBeenCalledWith("[mesh] answer failed for bob", accessErr);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(1);
+      expect(pc1.closed).toBe(false);
+
+      // Proof that SID 4321 stayed committed: a subsequent fresh offer with SID 4322 sees currentSid="4321" !== "4322" and replaces pc1!
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("4322", 3, true) });
+      expect(pc1.closed).toBe(true);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+      mesh.close();
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it("enforces Mesh retired-SID ring cap, polite remoteSharing stall stagger, unpaired incompatible-offer recovery, and budget/reconcile guards", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const cb = makeCb();
+      const mesh = new Mesh("alice", opts, () => {}, cb);
+      mesh.addMember("bob", true);
+      mesh.addMember("carol", false);
+      await mesh.setCapture(makeCapture());
+
+      // 1. Polite peer (alice < bob): remoteSharing=true staggers stall ICE restart to 5.5s, whereas remoteSharing=false uses 4s
+      const bobPc = FakeRTCPeerConnection.instances[0]!;
+      const carolPc = FakeRTCPeerConnection.instances[1]!;
+      bobPc.signalingState = "have-local-offer";
+      carolPc.signalingState = "have-local-offer";
+      await mesh.handleSignal("bob", { k: "answer", sdp: sdpWithSid("r0", 3, true) });
+      await mesh.handleSignal("carol", { k: "answer", sdp: sdpWithSid("c0", 3, true) });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(carolPc.restartIceCalls).toBe(1);
+      expect(bobPc.restartIceCalls).toBe(0);
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(bobPc.restartIceCalls).toBe(1);
+
+      // 2. Retired SID ring cap (MAX_RETIRED_SIDS = 8): retiring 9 SIDs evicts the oldest (r1) while keeping r2..r9 retired
+      mesh.removePeer("carol");
+      for (let i = 1; i <= 9; i++) {
+        await mesh.handleSignal("carol", { k: "answer", sdp: sdpWithSid(`r${i}`, 3, true) });
+      }
+      mesh.addPeer("carol");
+      const carolPc2 = FakeRTCPeerConnection.instances.at(-1)!;
+      carolPc2.signalingState = "have-local-offer";
+      const carolSrdSpy = vi.spyOn(carolPc2, "setRemoteDescription");
+      await mesh.handleSignal("carol", { k: "answer", sdp: sdpWithSid("r2", 3, true) });
+      expect(carolSrdSpy).not.toHaveBeenCalled();
+      await mesh.handleSignal("carol", { k: "answer", sdp: sdpWithSid("r1", 3, true) });
+      expect(carolSrdSpy).toHaveBeenCalledTimes(1);
+
+      // removeMember clears retired SIDs so r9 is accepted after carol rejoins
+      mesh.removeMember("carol");
+      mesh.addMember("carol", false);
+      const carolPc3 = FakeRTCPeerConnection.instances.at(-1)!;
+      carolPc3.signalingState = "have-local-offer";
+      await mesh.handleSignal("carol", { k: "answer", sdp: sdpWithSid("r9", 3, true) });
+      expect(carolPc3.remoteDescription?.sdp).toContain("o=- r9");
+
+      // 3. !existing + >3 m-line offer while sharing schedules link replacement; currentSid===null incompatible <=3 m-line offer recovers
+      mesh.removePeer("carol");
+      const beforeReneg = FakeRTCPeerConnection.instances.length;
+      await mesh.handleSignal("carol", { k: "offer", sdp: sdpWithSid("reneg1", 5, true) });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(beforeReneg + 1);
+
+      const unpairedPc = FakeRTCPeerConnection.instances.at(-1)!;
+      const accessErr = new Error("The order of m-lines doesn't match");
+      accessErr.name = "InvalidAccessError";
+      unpairedPc.setRemoteDescription = vi.fn().mockRejectedValueOnce(accessErr);
+      await mesh.handleSignal("carol", { k: "offer", sdp: sdpWithSid("unp1", 2, false) });
+      expect(unpairedPc.closed).toBe(true);
+      const replacedCarolPc = FakeRTCPeerConnection.instances.at(-1)!;
+      // Polite alice < carol receiving offer without m=application must NOT open local control channel
+      expect(replacedCarolPc.dataChannels).toHaveLength(0);
+
+      // 4. Connected sharer receiving mismatched answer SID retires that SID so later offers with it are dropped
+      replacedCarolPc.connectionState = "connected";
+      replacedCarolPc.onconnectionstatechange?.();
+      await mesh.handleSignal("carol", { k: "answer", sdp: sdpWithSid("retire-me", 3, true) });
+      const countBeforeRetired = FakeRTCPeerConnection.instances.length;
+      await mesh.handleSignal("carol", { k: "offer", sdp: sdpWithSid("retire-me", 3, true) });
+      expect(FakeRTCPeerConnection.instances).toHaveLength(countBeforeRetired);
+
+      // 5. syncSendingBudgets rejection logs warning; removePeer updates remaining sibling's bitrate
+      const siblingSender = FakeRTCPeerConnection.instances[0]!.transceivers[0]!.sender;
+      const siblingSetParamsSpy = vi.spyOn(siblingSender, "setParameters").mockRejectedValue(new Error("budget-err"));
+      mesh.removePeer("carol");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(warnSpy).toHaveBeenCalledWith("[mesh] syncSendingBudgets bob", expect.any(Error));
+      siblingSetParamsSpy.mockRestore();
+
+      // 6. reconnectPeerIfUnhealthy ignores unknown peers, adds missing link while sharing, and does not add link when viewer
+      const countBeforeGhost = FakeRTCPeerConnection.instances.length;
+      mesh.reconnectPeerIfUnhealthy("ghost");
+      expect(FakeRTCPeerConnection.instances).toHaveLength(countBeforeGhost);
+      mesh.reconnectPeerIfUnhealthy("carol"); // carol has no link while sharing -> addPeer("carol")
+      expect(FakeRTCPeerConnection.instances).toHaveLength(countBeforeGhost + 1);
+
+      // Viewer guards: handleIncompatibleOffer with >3 m-lines does not close viewer link; reconnectPeerIfUnhealthy does not addPeer; reconcileAfterResume drops unwanted link
+      await mesh.setCapture(null);
+      mesh.setMemberSharing("carol", true);
+      await mesh.handleSignal("carol", { k: "offer", sdp: sdpWithSid("v1", 3, true) });
+      const viewerCarolPc = FakeRTCPeerConnection.instances.at(-1)!;
+      viewerCarolPc.setRemoteDescription = vi.fn().mockRejectedValueOnce(accessErr);
+      await mesh.handleSignal("carol", { k: "offer", sdp: sdpWithSid("v1", 5, true) });
+      expect(viewerCarolPc.closed).toBe(false);
+
+      viewerCarolPc.connectionState = "disconnected";
+      const countBeforeViewerReconn = FakeRTCPeerConnection.instances.length;
+      mesh.reconnectPeerIfUnhealthy("carol");
+      expect(viewerCarolPc.closed).toBe(true);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(countBeforeViewerReconn);
+
+      // Unwanted link manually opened while neither side shares is cleaned up by reconcileAfterResume
+      mesh.setMemberSharing("carol", false);
+      mesh.addPeer("carol");
+      const unwantedPc = FakeRTCPeerConnection.instances.at(-1)!;
+      mesh.reconcileAfterResume();
+      expect(unwantedPc.closed).toBe(true);
+      mesh.close();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("verifies PeerLink transceiver init, ICE error/ignoreOffer guards, retryUnansweredOffer re-offer/null-RD escalation, local SDP control check, and error logging", async () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const signals: Array<{ to: string; data: SignalData }> = [];
+      const cb = makeCb();
+      const mesh = new Mesh("zoe", opts, (to, data) => signals.push({ to, data }), cb);
+      mesh.addMember("bob", false);
+
+      // 1. Audio-null capture passes "audio" kind and { direction: "sendonly", streams: [cap.stream] }
+      const videoOnlyCap = { ...makeCapture(), audio: null };
+      await mesh.setCapture(videoOnlyCap);
+      const pc1 = FakeRTCPeerConnection.instances[0]!;
+      expect(pc1.transceiverCalls).toEqual([
+        { trackOrKind: videoOnlyCap.video, init: { direction: "sendonly", streams: [videoOnlyCap.stream] } },
+        { trackOrKind: "audio", init: { direction: "sendonly", streams: [videoOnlyCap.stream] } },
+      ]);
+
+      // 2. reapplyCodec invokes setCodecPreferences on video transceiver (clear initial call first)
+      (globalThis as unknown as { RTCRtpSender: { getCapabilities: unknown } }).RTCRtpSender = {
+        getCapabilities: () => ({ codecs: [{ mimeType: "video/AV1" }, { mimeType: "video/H264" }] }),
+      };
+      const codecPrefSpy = vi.spyOn(pc1.transceivers[0]!, "setCodecPreferences");
+      codecPrefSpy.mockClear();
+      mesh.setCodec("av1");
+      expect(codecPrefSpy).toHaveBeenCalledTimes(1);
+
+      // 3. retryUnansweredOffer with remoteDescription === null immediately escalates to link replacement (onStalled)
+      pc1.remoteDescription = null;
+      pc1.signalingState = "have-local-offer";
+      pc1.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(pc1.closed).toBe(true);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(2);
+
+      // 4. Connected have-local-offer with remoteDescription !== null rolls back AND sends a new offer at 5s
+      const pc2 = FakeRTCPeerConnection.instances[1]!;
+      pc2.connectionState = "connected";
+      pc2.remoteDescription = { type: "answer", sdp: sdpWithSid("p2", 3, true) };
+      pc2.signalingState = "have-local-offer";
+      pc2.onconnectionstatechange?.();
+      signals.length = 0;
+      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(signals.filter((s) => s.data.k === "offer").length).toBeGreaterThanOrEqual(1);
+
+      // 5. addIceCandidate rejection logs warning when open & !ignoreOffer, silent when ignoreOffer or closed
+      pc2.addIceCandidate = vi.fn().mockRejectedValue(new Error("ice-bad"));
+      await mesh.handleSignal("bob", { k: "ice", candidate: { candidate: "c-err", sdpMid: "0", sdpMLineIndex: 0 } });
+      expect(warnSpy).toHaveBeenCalledWith("[mesh] addIceCandidate bob", expect.any(Error));
+
+      // Impolite zoe in have-local-offer ignores incoming colliding offer, clears buffered pendingIce, and drops subsequent ICE silently
+      warnSpy.mockClear();
+      pc2.remoteDescription = null;
+      await mesh.handleSignal("bob", { k: "ice", candidate: { candidate: "buffered-before-glare", sdpMid: "0", sdpMLineIndex: 0 } });
+      pc2.signalingState = "have-local-offer";
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("p2", 3, true) });
+      await mesh.handleSignal("bob", { k: "ice", candidate: { candidate: "c-ignored", sdpMid: "0", sdpMLineIndex: 0 } });
+      expect(warnSpy).not.toHaveBeenCalled();
+      // Subsequent valid answer sets remoteDescription -> buffered ICE must have been cleared by ignoreOffer!
+      pc2.addIceCandidate = FakeRTCPeerConnection.prototype.addIceCandidate.bind(pc2);
+      await mesh.handleSignal("bob", { k: "answer", sdp: sdpWithSid("p2", 3, true) });
+      expect(pc2.addedCandidates).toEqual([]);
+
+      // 6. Impolite peer accepts incoming control channel once local channel is closed, and accepts superseding remote channel (origin === "remote")
+      const localDc = pc2.dataChannels[0]!;
+      localDc.readyState = "closed";
+      const incomingDc = new FakeDataChannel("control");
+      pc2.ondatachannel?.({ channel: incomingDc });
+      expect(incomingDc.readyState).toBe("open");
+      const supersedingDc = new FakeDataChannel("control");
+      pc2.ondatachannel?.({ channel: supersedingDc });
+      expect(incomingDc.readyState).toBe("closed");
+      expect(supersedingDc.readyState).toBe("open");
+
+      // flushViewRequest send failure logs warning
+      warnSpy.mockClear();
+      supersedingDc.send = () => { throw new Error("dc-send-fail"); };
+      mesh.setViewing("bob", false);
+      expect(warnSpy).toHaveBeenCalledWith("[mesh] could not send view state to bob", expect.any(Error));
+
+      // setSenderActive setParameters failure logs warning; empty encodings is a safe no-op
+      warnSpy.mockClear();
+      const vSender = pc2.transceivers[0]!.sender;
+      const setActiveSpy = vi.spyOn(vSender, "setParameters").mockRejectedValueOnce(new Error("active-fail"));
+      supersedingDc.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(warnSpy).toHaveBeenCalledWith("[mesh] setSenderActive bob", expect.any(Error));
+      setActiveSpy.mockRestore();
+
+      // Empty encodings does not throw
+      const emptyEncSpy = vi
+        .spyOn(vSender, "getParameters")
+        .mockReturnValueOnce({ encodings: [] } as unknown as RTCRtpSendParameters);
+      supersedingDc.onmessage?.({ data: JSON.stringify({ c: "view", want: true }) });
+      await vi.advanceTimersByTimeAsync(10);
+      emptyEncSpy.mockRestore();
+
+      // localDescription with m=application satisfies hasControlChannel even when channel is closed
+      pc2.localDescription = { type: "offer", sdp: sdpWithSid("local-app", 3, true) };
+      pc2.remoteDescription = { type: "answer", sdp: sdpWithSid("p2", 2, false) };
+      supersedingDc.readyState = "closed";
+      const dcCountBefore = pc2.dataChannels.length;
+      mesh.setMemberSharing("bob", true);
+      mesh.setMemberSharing("bob", false);
+      expect(pc2.dataChannels).toHaveLength(dcCountBefore);
+
+      // Without m=application in SDP and with closed channel, ensureControlChannel opens a new { ordered: true } "local" channel
+      pc2.localDescription = { type: "offer", sdp: sdpWithSid("local-no-app", 2, false) };
+      mesh.setMemberSharing("bob", true);
+      mesh.setMemberSharing("bob", false);
+      expect(pc2.dataChannels).toHaveLength(dcCountBefore + 1);
+      expect(pc2.dataChannelInits.at(-1)).toEqual({ ordered: true });
+      // Because ensureControlChannel bound with origin "local" and zoe > bob, an incoming duplicate is rejected!
+      const dupAfterEnsure = new FakeDataChannel("control");
+      pc2.ondatachannel?.({ channel: dupAfterEnsure });
+      expect(dupAfterEnsure.readyState).toBe("closed");
+      // Calling setMemberSharing(false) again while local channel is open does NOT open another channel
+      mesh.setMemberSharing("bob", true);
+      mesh.setMemberSharing("bob", false);
+      expect(pc2.dataChannels).toHaveLength(dcCountBefore + 1);
+
+      // 7. onTrack: audio-only sets remoteStream (re-emitted on sharing toggle), video replaces it, subsequent audio keeps video stream
+      const audioTrack = { kind: "audio", readyState: "live", addEventListener: vi.fn() } as unknown as MediaStreamTrack;
+      const audioStream = { getVideoTracks: () => [] } as unknown as MediaStream;
+      const videoTrack = { kind: "video", readyState: "live", addEventListener: vi.fn() } as unknown as MediaStreamTrack;
+      const videoStream = { getVideoTracks: () => [videoTrack] } as unknown as MediaStream;
+      pc2.ontrack?.({ track: audioTrack, streams: [audioStream], receiver: {} as RTCRtpReceiver } as unknown as RTCTrackEvent);
+      vi.mocked(cb.onRemoteStream).mockClear();
+      mesh.setMemberSharing("bob", true);
+      expect(cb.onRemoteStream).toHaveBeenCalledWith("bob", audioStream);
+
+      pc2.ontrack?.({ track: videoTrack, streams: [videoStream], receiver: {} as RTCRtpReceiver } as unknown as RTCTrackEvent);
+      pc2.ontrack?.({ track: audioTrack, streams: [audioStream], receiver: {} as RTCRtpReceiver } as unknown as RTCTrackEvent);
+      vi.mocked(cb.onRemoteStream).mockClear();
+      mesh.setMemberSharing("bob", false);
+      mesh.setMemberSharing("bob", true);
+      expect(cb.onRemoteStream).toHaveBeenCalledWith("bob", videoStream);
+
+      // 8. detachCapture while remote is STILL sharing keeps pc2 open AND cancels its active stall watchdog timer!
+      await vi.advanceTimersByTimeAsync(10);
+      pc2.connectionState = "disconnected";
+      pc2.signalingState = "stable";
+      pc2.onconnectionstatechange?.();
+      expect(vi.getTimerCount()).toBe(1);
+      await mesh.setCapture(null);
+      expect(pc2.closed).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+      const restartsBefore = pc2.restartIceCalls;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(pc2.restartIceCalls).toBe(restartsBefore);
+
+      // Re-attaching capture on an already-disconnected paired link calls syncWatchdog() immediately!
+      await mesh.setCapture(makeCapture());
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(pc2.restartIceCalls).toBe(restartsBefore + 1);
+
+      // 9. createOffer/createAnswer with undefined sdp and isNegotiatingOffer during pending createOffer
+      mesh.removePeer("bob");
+      mesh.setMemberSharing("bob", false);
+      const offerGate = { resolve: (_v: RTCSessionDescriptionInit) => {} };
+      const pendingOffer = new Promise<RTCSessionDescriptionInit>((r) => { offerGate.resolve = r; });
+      mesh.addPeer("bob");
+      const pc3 = FakeRTCPeerConnection.instances.at(-1)!;
+      await vi.advanceTimersByTimeAsync(10);
+      pc3.createOffer = () => pendingOffer;
+      pc3.onnegotiationneeded?.();
+      // Answer arriving while createOffer is in flight (isNegotiatingOffer() === true) must NOT retire SID "in-flight"
+      await mesh.handleSignal("bob", { k: "answer", sdp: sdpWithSid("in-flight", 3, true) });
+      offerGate.resolve({ type: "offer" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(pc3.localDescription?.sdp).toBe("");
+      pc3.signalingState = "have-local-offer";
+      await mesh.handleSignal("bob", { k: "answer", sdp: sdpWithSid("in-flight", 3, true) });
+      expect(pc3.remoteDescription?.sdp).toContain("o=- in-flight");
+
+      // createAnswer returning undefined sdp uses "" fallback
+      pc3.createAnswer = async () => ({ type: "answer" });
+      await mesh.handleSignal("bob", { k: "offer", sdp: sdpWithSid("in-flight", 5, true) });
+      expect(pc3.localDescription?.sdp).toBe("");
+      mesh.close();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("verifies PeerLink.close() timer/control teardown, duplicate view-state no-op, startBitrateKbps scaling, answer SID guards, and budget-capped incompatible offers", async () => {
+    vi.useFakeTimers();
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const signals: Array<{ to: string; data: SignalData }> = [];
+      const cb = makeCb();
+
+      // 1. PeerLink.close() clears active stall watchdog timer, active controlLimiter timer, and detaches control channel
+      const m1 = new Mesh("zoe", opts, (to, data) => signals.push({ to, data }), cb);
+      m1.addMember("bob", false);
+      m1.addMember("carol", false);
+      await m1.setCapture(makeCapture());
+      const bobPc = FakeRTCPeerConnection.instances[0]!;
+      const carolPc = FakeRTCPeerConnection.instances[1]!;
+      const bobDc = bobPc.dataChannels[0]!;
+      // Duplicate view=true (already true) must NOT trigger syncSendingBudgets on carol
+      const carolSetParamsSpy = vi.spyOn(carolPc.transceivers[0]!.sender, "setParameters");
+      bobDc.onmessage?.({ data: JSON.stringify({ c: "view", want: true }) });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(carolSetParamsSpy).not.toHaveBeenCalled();
+
+      // Arm BOTH a stall watchdog timer and a deferred controlLimiter timer on bobPc, then close via removePeer
+      bobPc.remoteDescription = { type: "answer", sdp: sdpWithSid("cl1", 3, true) };
+      bobPc.connectionState = "disconnected";
+      bobPc.signalingState = "stable";
+      bobPc.onconnectionstatechange?.();
+      for (let i = 0; i < 20; i++) bobDc.onmessage?.({ data: JSON.stringify({ c: "view", want: true }) });
+      bobDc.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      expect(vi.getTimerCount()).toBe(2);
+      m1.removePeer("bob");
+      expect(vi.getTimerCount()).toBe(0);
+      expect(bobDc.readyState).toBe("closed");
+      expect(bobDc.onclose).toBeNull();
+
+      // 2. PeerLink with remoteDescription === null does NOT arm connect-stall watchdog;
+      //    closing mid-setRemoteDescription or mid-createAnswer logs zero console.error
+      carolPc.remoteDescription = null;
+      carolPc.connectionState = "disconnected";
+      carolPc.signalingState = "stable";
+      carolPc.onconnectionstatechange?.();
+      expect(vi.getTimerCount()).toBe(0);
+
+      carolPc.setRemoteDescription = async () => { carolPc.signalingState = "closed"; throw new Error("closed-srd"); };
+      await m1.handleSignal("carol", { k: "offer", sdp: sdpWithSid("cl2", 3, true) });
+      expect(errSpy).not.toHaveBeenCalled();
+      m1.close();
+
+      // 3. Viewer stable unpaired link receiving answer does NOT retire SID; paired sharer receiving same-SID answer when stable does NOT retire own SID
+      FakeRTCPeerConnection.instances = [];
+      const m2 = new Mesh("alice", opts, () => {}, cb);
+      m2.addMember("bob", true);
+      m2.addPeer("bob", true); // viewer link with currentSid === null and signalingState === "stable"
+      await m2.handleSignal("bob", { k: "answer", sdp: sdpWithSid("viewer-keep", 3, true) });
+      await m2.handleSignal("bob", { k: "offer", sdp: sdpWithSid("viewer-keep", 3, true) });
+      expect(FakeRTCPeerConnection.instances[0]!.remoteDescription?.sdp).toContain("o=- viewer-keep");
+
+      await m2.setCapture(makeCapture());
+      const alicePc = FakeRTCPeerConnection.instances[0]!;
+      // Answering polite link (alice < bob) with default attachCapture(cap) does NOT open local control channel
+      expect(alicePc.dataChannels).toHaveLength(0);
+      // Paired sharer (currentSid === "viewer-keep") in stable receives same-SID answer -> must NOT retire "viewer-keep"
+      alicePc.signalingState = "stable";
+      await m2.handleSignal("bob", { k: "answer", sdp: sdpWithSid("viewer-keep", 3, true) });
+      await m2.handleSignal("bob", { k: "offer", sdp: sdpWithSid("viewer-keep", 5, true) });
+      expect((alicePc.remoteDescription?.sdp.match(/^m=/gm) ?? []).length).toBe(5);
+
+      // setMemberSharing("bob", true) when already sharing must NOT open control channel
+      m2.setMemberSharing("bob", true);
+      expect(alicePc.dataChannels).toHaveLength(0);
+
+      // handleIncompatibleOffer respects 6/10s budget cap: after 6 replacements, 7th InvalidAccessError does NOT replace
+      const accessErr = new Error("The order of m-lines doesn't match");
+      accessErr.name = "InvalidAccessError";
+      for (let i = 1; i <= 6; i++) {
+        await m2.handleSignal("bob", { k: "offer", sdp: sdpWithSid(`cap-${i}`, 3, true) });
+      }
+      const cappedPc = FakeRTCPeerConnection.instances.at(-1)!;
+      cappedPc.setRemoteDescription = vi.fn().mockRejectedValueOnce(accessErr);
+      const beforeCapped = FakeRTCPeerConnection.instances.length;
+      await m2.handleSignal("bob", { k: "offer", sdp: sdpWithSid("cap-6", 3, true) });
+      expect(cappedPc.closed).toBe(false);
+      expect(FakeRTCPeerConnection.instances).toHaveLength(beforeCapped);
+      m2.close();
+
+      // 4. replaceLinkForOffer calls syncSendingBudgets on sibling, and concurrent setCapture with m=application skips duplicate attachCapture and skips ensureControlChannel
+      FakeRTCPeerConnection.instances = [];
+      const m3 = new Mesh("zoe", opts, () => {}, cb);
+      m3.addMember("bob", true);
+      m3.addMember("carol", false);
+      await m3.setCapture(makeCapture());
+      const m3CarolPc = FakeRTCPeerConnection.instances[1]!;
+      const m3CarolParams = vi.spyOn(m3CarolPc.transceivers[0]!.sender, "setParameters");
+      await m3.handleSignal("bob", { k: "offer", sdp: sdpWithSid("sib-1", 3, true) });
+      m3CarolParams.mockClear();
+      await m3.handleSignal("bob", { k: "offer", sdp: sdpWithSid("sib-2", 3, true) });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(m3CarolParams).toHaveBeenCalled();
+
+      // Concurrent setCapture with incoming offer that ALREADY has m=application: needControl=false so no extra local channel, and cap2 is attached only once
+      const gate = { resolve: () => {} };
+      const wait = new Promise<void>((r) => { gate.resolve = r; });
+      const OrigPC = FakeRTCPeerConnection;
+      class DelayedPc extends OrigPC {
+        override async setRemoteDescription(desc: RTCSessionDescriptionInit): Promise<void> {
+          await wait;
+          await super.setRemoteDescription(desc);
+        }
+      }
+      vi.stubGlobal("RTCPeerConnection", DelayedPc);
+      const repP = m3.handleSignal("bob", { k: "offer", sdp: sdpWithSid("sib-3", 3, true) });
+      await vi.advanceTimersByTimeAsync(5);
+      const bobPcNew = FakeRTCPeerConnection.instances.at(-1)!;
+      const cap2 = makeCapture();
+      const setP = m3.setCapture(cap2);
+      gate.resolve();
+      await Promise.all([repP, setP]);
+      const replaceTrackSpy = vi.spyOn(bobPcNew.transceivers[0]!.sender, "replaceTrack");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(bobPcNew.dataChannels).toHaveLength(0);
+      expect(replaceTrackSpy).not.toHaveBeenCalled();
+      m3.close();
+
+      // 5. startBitrateKbps uses DEFAULT_START_BITRATE_KBPS (4000) for viewer vs dynamic scaled bitrate (6000) for 1-viewer sharer
+      vi.stubGlobal("RTCPeerConnection", FakeRTCPeerConnection);
+      FakeRTCPeerConnection.instances = [];
+      const viewerMesh = new Mesh("alice", opts, () => {}, cb);
+      viewerMesh.addMember("bob", true);
+      await viewerMesh.handleSignal("bob", {
+        k: "offer",
+        sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n",
+      });
+      expect(FakeRTCPeerConnection.instances[0]!.remoteDescription?.sdp).toContain("x-google-start-bitrate=4000");
+      viewerMesh.close();
+
+      FakeRTCPeerConnection.instances = [];
+      const sharerSignals: Array<{ to: string; data: SignalData }> = [];
+      const sharerMesh = new Mesh("zoe", opts, (to, data) => sharerSignals.push({ to, data }), cb);
+      sharerMesh.addMember("p1", false);
+      await sharerMesh.setCapture(makeCapture());
+      const p1Pc = FakeRTCPeerConnection.instances[0]!;
+      p1Pc.createOffer = async () => ({
+        type: "offer",
+        sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 H264/90000\r\n",
+      });
+      p1Pc.onnegotiationneeded?.();
+      await vi.advanceTimersByTimeAsync(10);
+      const sentOffer = sharerSignals.find((s) => s.to === "p1" && s.data.k === "offer");
+      expect(sentOffer?.data.k === "offer" ? sentOffer.data.sdp : "").toContain("x-google-start-bitrate=6000");
+      sharerMesh.close();
+    } finally {
+      errSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
 
