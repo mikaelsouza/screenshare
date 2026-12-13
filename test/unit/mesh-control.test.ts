@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   type ControlMessage, ControlRateLimiter, isIncompatibleSdpError, LinkStallWatchdog,
-  parseControlMessage, parseSdpSessionId, PendingIceBuffer, sdpHasDataChannel, sdpMediaLineCount,
+  parseControlMessage, parseSdpSessionId, PeerControlChannel, PendingIceBuffer, sdpHasDataChannel, sdpMediaLineCount,
 } from "@src/mesh-control";
 
 describe("mesh-control", () => {
@@ -507,6 +507,77 @@ describe("mesh-control", () => {
       await vi.advanceTimersByTimeAsync(10_000);
       expect(onViewerFailed).toHaveBeenCalledTimes(2);
       dog.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("resets ControlRateLimiter counters and gates inbound PeerControlChannel messages with canAcceptRemoteViewing", async () => {
+    vi.useFakeTimers();
+    try {
+      const limiter = new ControlRateLimiter();
+      const seen: boolean[] = [];
+      for (let i = 0; i < 20; i++) limiter.handle(JSON.stringify({ c: "view", want: false }), (m) => seen.push(m.want));
+      for (let i = 0; i < 20; i++) limiter.handle(JSON.stringify({ c: "view", want: true }), (m) => seen.push(m.want));
+      expect(seen).toHaveLength(20);
+      // Resetting cancels deferred flush and restores the full 20-message budget immediately
+      limiter.reset();
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(seen).toHaveLength(20);
+      limiter.handle(JSON.stringify({ c: "view", want: false }), (m) => seen.push(m.want));
+      expect(seen).toHaveLength(21);
+
+      let accepting = false;
+      const changes: Array<{ want: boolean; changed: boolean }> = [];
+      const ctrl = new PeerControlChannel({
+        peerId: "peer-b",
+        polite: true,
+        isClosed: () => false,
+        canAcceptRemoteViewing: () => accepting,
+        onRemoteClosed: () => {},
+        onRemoteViewingChange: (want, changed) => changes.push({ want, changed }),
+      });
+
+      const sent: string[] = [];
+      const ch = {
+        label: "control",
+        readyState: "connecting" as RTCDataChannelState,
+        onopen: null as (() => void) | null,
+        onmessage: null as ((ev: { data: unknown }) => void) | null,
+        onclose: null as (() => void) | null,
+        send: (data: string) => sent.push(data),
+        close: () => { ch.readyState = "closed"; },
+      };
+      ctrl.handleIncoming(ch as unknown as RTCDataChannel);
+
+      // clearDesiredView prevents a buffered request from flushing on channel open
+      ctrl.requestRemoteVideo(false);
+      ctrl.clearDesiredView();
+      ch.readyState = "open";
+      ch.onopen?.();
+      expect(sent).toEqual([]);
+
+      // While not accepting, bursts are ignored without consuming rate-limit budget
+      for (let i = 0; i < 40; i++) ch.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      expect(changes).toEqual([]);
+      expect(ctrl.isRemoteViewing).toBe(true);
+
+      // Once accepting, immediate messages apply and deferred flushes respect canAcceptRemoteViewing
+      accepting = true;
+      for (let i = 0; i < 20; i++) ch.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      ch.onmessage?.({ data: JSON.stringify({ c: "view", want: true }) });
+      expect(ctrl.isRemoteViewing).toBe(false);
+      accepting = false;
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(ctrl.isRemoteViewing).toBe(false);
+
+      // resetRemoteViewing restores isRemoteViewing=true and full rate-limit budget for next share
+      ctrl.resetRemoteViewing();
+      expect(ctrl.isRemoteViewing).toBe(true);
+      accepting = true;
+      ch.onmessage?.({ data: JSON.stringify({ c: "view", want: false }) });
+      expect(ctrl.isRemoteViewing).toBe(false);
+      ctrl.close();
     } finally {
       vi.useRealTimers();
     }

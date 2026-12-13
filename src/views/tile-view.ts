@@ -98,6 +98,7 @@ export class TileView {
     const health = document.createElement("span");
     health.className = "tile-health";
     health.hidden = !this.ctrl.isStatsOpen(peerId);
+    if (this.ctrl.isPaused(peerId)) health.textContent = "paused";
     this.healthEls.set(peerId, health);
 
     const footer = document.createElement("div");
@@ -174,9 +175,11 @@ export class TileView {
     wrap.append(bar);
   }
 
-  applyViewing(peerId: PeerId): void {
-    const isPip = document.pictureInPictureElement === this.videos.get(peerId);
-    const want = this.ctrl.shouldRequestVideo(peerId, isPip);
+  applyViewing(peerId: PeerId, defaultWhenUnknown = false): void {
+    const video = this.videos.get(peerId);
+    if (!video) return;
+    const isPip = document.pictureInPictureElement === video;
+    const want = this.ctrl.shouldRequestVideo(peerId, isPip) ?? (defaultWhenUnknown ? true : null);
     if (want !== null) this.cb.onViewingChange(peerId, want);
   }
 
@@ -395,17 +398,17 @@ export class TileView {
   }
 
   setPaused(peerId: PeerId, value: boolean): void {
+    const wasPaused = this.ctrl.isPaused(peerId);
     this.ctrl.setPaused(peerId, value);
     const video = this.videos.get(peerId);
+    if (!video) { if (wasPaused && !value) this.cb.onViewingChange(peerId, true); return; }
     const target = this.healthEls.get(peerId);
-    if (value && target) target.textContent = "paused";
+    if (target && (value || target.textContent === "paused")) target.textContent = value ? "paused" : "";
     this.dismissUnmutePrompt(peerId);
     this.applyAudio(peerId);
-    if (video) {
-      if (value) video.pause();
-      else this.startPlayback(video, peerId);
-    }
-    this.applyViewing(peerId);
+    if (value) video.pause();
+    else this.startPlayback(video, peerId);
+    this.applyViewing(peerId, !value);
     this.renderTileControls(peerId);
   }
 
@@ -499,24 +502,23 @@ export class TileView {
     this.unmutePrompts.delete(peerId);
   }
 
-  removeTile(peerId: PeerId): void {
+  removeTile(peerId: PeerId, options?: { preservePaused?: boolean }): void {
+    const preservePaused = options?.preservePaused === true;
     const video = this.videos.get(peerId);
-    if (!video) return;
+    if (!video) { if (!preservePaused) this.ctrl.setPaused(peerId, false); return; }
     this.observers.get(peerId)?.disconnect();
     this.observers.delete(peerId);
     this.dismissUnmutePrompt(peerId);
     this.autoplayMuted.delete(peerId);
     this.playbackGen.delete(peerId);
-    if (document.pictureInPictureElement === video) {
-      this.cb.runBackground(document.exitPictureInPicture());
-    }
+    if (document.pictureInPictureElement === video) this.cb.runBackground(document.exitPictureInPicture());
     this.teardownBoostPipe(peerId);
     video.srcObject = null;
     video.closest(".tile")?.remove();
     this.videos.delete(peerId);
     this.healthEls.delete(peerId);
     this.controls.delete(peerId);
-    const { clearedFocus } = this.ctrl.unregisterTile(peerId);
+    const { clearedFocus } = this.ctrl.unregisterTile(peerId, preservePaused);
     if (clearedFocus) this.setFocusedTile(null);
     this.cb.onSyncViewState();
   }
@@ -546,6 +548,7 @@ export class TileView {
 
   clearAll(): void {
     for (const id of [...this.videos.keys()]) this.removeTile(id);
+    this.ctrl.prunePaused(new Set());
     this.audioBoost.teardownAll();
     this.autoplayMuted.clear();
     this.playbackGen.clear();

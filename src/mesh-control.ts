@@ -127,6 +127,13 @@ export class ControlRateLimiter {
   close(): void {
     this.clearDeferred();
   }
+
+  reset(): void {
+    this.clearDeferred();
+    this.windowStart = 0;
+    this.messageCount = 0;
+    this.deferredParseCount = 0;
+  }
 }
 
 /**
@@ -358,6 +365,7 @@ export interface PeerControlHooks {
   peerId: PeerId;
   polite: boolean;
   isClosed: () => boolean;
+  canAcceptRemoteViewing?: () => boolean;
   onRemoteClosed: () => void;
   onRemoteViewingChange: (want: boolean, changed: boolean) => void;
 }
@@ -402,6 +410,15 @@ export class PeerControlChannel {
     this.flushViewRequest();
   }
 
+  clearDesiredView(): void {
+    this.desiredView = null;
+  }
+
+  resetRemoteViewing(): void {
+    this.limiter.reset();
+    this.remoteWantsVideo = true;
+  }
+
   private flushViewRequest(): void {
     if (this.desiredView === null || this.ch?.readyState !== "open") return;
     const msg: ControlMessage = { c: "view", want: this.desiredView };
@@ -430,7 +447,9 @@ export class PeerControlChannel {
       this.hooks.onRemoteClosed();
     };
     ch.onmessage = (ev) => {
+      if (this.hooks.canAcceptRemoteViewing && !this.hooks.canAcceptRemoteViewing()) return;
       this.limiter.handle(ev.data, (msg) => {
+        if (this.hooks.canAcceptRemoteViewing && !this.hooks.canAcceptRemoteViewing()) return;
         const prev = this.remoteWantsVideo;
         this.remoteWantsVideo = msg.want;
         this.hooks.onRemoteViewingChange(msg.want, prev !== msg.want);

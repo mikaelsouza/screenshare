@@ -1003,6 +1003,201 @@ describe("room-wiring recent rooms integration", () => {
       vi.useRealTimers();
     }
   });
+
+  it("preserves viewer pause across transient stream drops and preserveSessionUi recovery while clearing non-paused viewing and stopped sharers", async () => {
+    const h = makeWiringHarness({ code: "PAUS2345" });
+    const sentSignals: Array<{ to: string; data: unknown }> = [];
+
+    class FakePc {
+      static instances: FakePc[] = [];
+      connectionState = "connected";
+      signalingState = "stable";
+      localDescription: { sdp: string } | null = null;
+      remoteDescription: { sdp: string } | null = null;
+      onnegotiationneeded: (() => void) | null = null;
+      onicecandidate: ((e: { candidate: null }) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      ontrack: ((e: { track: { kind: string; addEventListener: () => void }; receiver: object; streams: object[] }) => void) | null = null;
+      ondatachannel: ((e: { channel: unknown }) => void) | null = null;
+      constructor() { FakePc.instances.push(this); }
+      async setRemoteDescription(d: { sdp: string }): Promise<void> { this.remoteDescription = d; }
+      async createAnswer(): Promise<{ type: string; sdp: string }> { return { type: "answer", sdp: "v=0\r\nm=video 9\r\n" }; }
+      async setLocalDescription(d: { sdp: string }): Promise<void> { this.localDescription = d; }
+      close(): void { this.signalingState = "closed"; this.connectionState = "closed"; }
+    }
+    vi.stubGlobal("RTCPeerConnection", FakePc);
+    try {
+      let currentMesh: ReturnType<RoomWiringContext["state"]["getMesh"]> = null;
+      const tileCtrl = new TileController();
+      const popovers = new PopoverToastController({ onJoinChipChange: vi.fn() });
+      const mountedVideos = new Map<string, { srcObject: unknown }>();
+      const applyViewing = vi.fn();
+      const removeTile = vi.fn((peerId: string, opts?: { preservePaused?: boolean }) => {
+        mountedVideos.delete(peerId);
+        if (opts?.preservePaused !== true) tileCtrl.setPaused(peerId, false);
+      });
+      const clientStub = {
+        isReady: true,
+        isFatal: false,
+        syncSharing: vi.fn(),
+        sendLiveSignal: (to: string, data: unknown) => sentSignals.push({ to, data }),
+        reconnectFresh: vi.fn(() => true),
+      };
+      const ctx: RoomWiringContext = {
+        controllers: { session: h.session, recentRooms: h.recentRooms, invite: new InviteController({ onChange: vi.fn() }), tileCtrl, popovers },
+        views: {
+          ui: { roomInput: { value: "" }, nameInput: { value: "Bob" }, roomNameInput: { value: "Bob" } } as unknown as UiElements,
+          tileView: {
+            videoPeerIds: () => [...mountedVideos.keys()],
+            getVideo: (id: string) => mountedVideos.get(id),
+            tileFor: (id: string) => {
+              let v = mountedVideos.get(id);
+              if (!v) { v = { srcObject: null }; mountedVideos.set(id, v); }
+              return v;
+            },
+            applyAudio: vi.fn(),
+            startPlayback: vi.fn(),
+            applyViewing,
+            removeTile,
+            updateTileLabel: vi.fn(),
+            renderSelfPreview: vi.fn(),
+          } as unknown as TileView,
+          health: { start: vi.fn(), clearAll: vi.fn() } as unknown as RoomWiringContext["views"]["health"],
+          chat: { onMessage: vi.fn(), onRateLimited: vi.fn(), syncReady: vi.fn(), onFreshWelcome: vi.fn() },
+        },
+        state: {
+          peerLeftTimers: new Map(),
+          getClient: () => clientStub as unknown as ReturnType<RoomWiringContext["state"]["getClient"]>,
+          getMesh: () => currentMesh,
+          setMesh: (m) => { currentMesh = m; },
+          getCapture: () => null,
+          isFocusedAndVisible: () => true,
+        },
+        actions: {
+          setStatus: vi.fn(),
+          setLobbyError: vi.fn(),
+          showTransientRoomNotice: vi.fn(),
+          scrubRoomUrl: vi.fn(),
+          teardownPeer: vi.fn((peerId: string) => { currentMesh?.removeMember(peerId); h.session.members.delete(peerId); }),
+          renderInviteMenu: vi.fn(),
+          renderRoster: vi.fn(),
+          renderJoinChip: vi.fn(),
+          syncViewState: vi.fn(),
+          stopSharing: vi.fn().mockResolvedValue(undefined),
+          leaveRoom: vi.fn(),
+        },
+      };
+
+      const handlers = buildSignalingHandlers(ctx, "PAUS2345", h.session.joinGeneration, () => undefined);
+      handlers.onWelcome(
+        "bob-1",
+        [
+          { id: "bob-1", name: "Bob", sharing: false },
+          { id: "alice", name: "Alice", sharing: true },
+          { id: "carol", name: "Carol", sharing: true },
+        ],
+        { host: false, locked: false },
+      );
+
+      // Connect Alice (manually paused) and Carol (offscreen only, not paused)
+      await currentMesh!.handleSignal("alice", { k: "offer", sdp: "v=0\r\no=- 101 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcAlice1 = FakePc.instances.at(-1)!;
+      pcAlice1.ontrack?.({ track: { kind: "video", addEventListener: () => {} }, receiver: {}, streams: [{ addEventListener: vi.fn() }] });
+      expect(applyViewing).toHaveBeenCalledWith("alice");
+      tileCtrl.setPaused("alice", true);
+      currentMesh!.setViewing("alice", false);
+
+      await currentMesh!.handleSignal("carol", { k: "offer", sdp: "v=0\r\no=- 201 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcCarol1 = FakePc.instances.at(-1)!;
+      pcCarol1.ontrack?.({ track: { kind: "video", addEventListener: () => {} }, receiver: {}, streams: [{ addEventListener: vi.fn() }] });
+      currentMesh!.setViewing("carol", false); // offscreen only (not manually paused)
+
+      const makeDc = () => {
+        const dc = {
+          label: "control", readyState: "open", sent: [] as string[],
+          onopen: null as (() => void) | null, onclose: null as (() => void) | null,
+          onmessage: null as ((e: { data: unknown }) => void) | null,
+          send: (d: string) => dc.sent.push(d), close: () => { dc.readyState = "closed"; },
+        };
+        return dc;
+      };
+      const dcA1 = makeDc();
+      const dcC1 = makeDc();
+      pcAlice1.ondatachannel?.({ channel: dcA1 });
+      pcCarol1.ondatachannel?.({ channel: dcC1 });
+      dcA1.onclose?.();
+      dcC1.onclose?.();
+
+      // Alice was paused -> preservePaused=true & desiredViewing retained; Carol was not paused -> preservePaused=false & clearViewing called
+      expect(removeTile).toHaveBeenCalledWith("alice", { preservePaused: true });
+      expect(removeTile).toHaveBeenCalledWith("carol", { preservePaused: false });
+      expect(tileCtrl.isPaused("alice")).toBe(true);
+      expect(tileCtrl.isPaused("carol")).toBe(false);
+
+      // Re-offer from both: Alice's new DC immediately flushes want:false; Carol's new DC sends nothing stale
+      await currentMesh!.handleSignal("alice", { k: "offer", sdp: "v=0\r\no=- 102 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const dcA2 = makeDc();
+      FakePc.instances.at(-1)!.ondatachannel?.({ channel: dcA2 });
+      expect(dcA2.sent).toEqual([JSON.stringify({ c: "view", want: false })]);
+
+      await currentMesh!.handleSignal("carol", { k: "offer", sdp: "v=0\r\no=- 202 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const dcC2 = makeDc();
+      FakePc.instances.at(-1)!.ondatachannel?.({ channel: dcC2 });
+      expect(dcC2.sent).toEqual([]);
+
+      // In-place resume where unmounted paused Alice stopped sharing clears pause
+      mountedVideos.delete("alice");
+      handlers.onWelcome(
+        "bob-1",
+        [
+          { id: "bob-1", name: "Bob", sharing: false },
+          { id: "alice", name: "Alice", sharing: false },
+          { id: "carol", name: "Carol", sharing: true },
+        ],
+        { host: false, locked: false },
+      );
+      expect(tileCtrl.isPaused("alice")).toBe(false);
+
+      // onPeerJoined with !sharing clears pause even for a peer not yet in activeMesh
+      tileCtrl.setPaused("dave", true);
+      handlers.onPeerJoined({ id: "dave", name: "Dave", sharing: false });
+      expect(tileCtrl.isPaused("dave")).toBe(false);
+
+      // Viewer recovery (preserveSessionUi=true) preserves pause ONLY for still-sharing peers and pre-seeds newMesh
+      vi.useFakeTimers();
+      try {
+        tileCtrl.setPaused("carol", true);
+        tileCtrl.setPaused("alice", true); // not sharing -> must be pruned
+        const pcC2 = FakePc.instances.at(-1)!;
+        pcC2.connectionState = "failed";
+        pcC2.onconnectionstatechange?.();
+        await vi.advanceTimersByTimeAsync(2_500);
+        expect(clientStub.reconnectFresh).toHaveBeenCalledTimes(1);
+
+        handlers.onWelcome(
+          "bob-2",
+          [
+            { id: "bob-2", name: "Bob", sharing: false },
+            { id: "alice", name: "Alice", sharing: false },
+            { id: "carol", name: "Carol", sharing: true },
+          ],
+          { host: false, locked: false },
+        );
+        expect(tileCtrl.isPaused("carol")).toBe(true);
+        expect(tileCtrl.isPaused("alice")).toBe(false);
+
+        await currentMesh!.handleSignal("carol", { k: "offer", sdp: "v=0\r\no=- 203 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+        const dcC3 = makeDc();
+        FakePc.instances.at(-1)!.ondatachannel?.({ channel: dcC3 });
+        expect(dcC3.sent).toEqual([JSON.stringify({ c: "view", want: false })]);
+      } finally {
+        vi.useRealTimers();
+      }
+      currentMesh!.close();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 interface FakeRecentDomEl {

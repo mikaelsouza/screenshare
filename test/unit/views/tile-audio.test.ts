@@ -685,4 +685,81 @@ describe("TileView autoplay and audio controls", () => {
     expect(vB.muted).toBe(false);
     expect(warnSpy).toHaveBeenCalled();
   });
+
+  it("syncs viewing state across pause/unpause before IO, non-PiP unmounted tiles, preservePaused remounts, and clearAll", () => {
+    const { stage } = installDomEnv(() => new FakeAudioContext("running"));
+    const viewing: Array<{ peerId: PeerId; want: boolean }> = [];
+    const ctrl = new TileController();
+    const ui = { stage } as unknown as UiElements;
+    const view = new TileView(ui, ctrl, {
+      onViewingChange: (peerId, want) => viewing.push({ peerId, want }),
+      onSyncViewState: () => {},
+      runBackground: (task) => { void task.catch(() => {}); },
+    });
+
+    // Non-PiP browser (pictureInPictureElement === undefined): unmounted applyViewing/setPaused(false) are no-ops
+    Object.defineProperty(globalThis.document, "pictureInPictureElement", { value: undefined, configurable: true });
+    view.applyViewing(PEER_A);
+    view.setPaused(PEER_A, false);
+    expect(viewing).toEqual([]);
+
+    // Mounted tile before IntersectionObserver fires: pause -> health="paused" & want:false; unpause -> clears health & want:true
+    const vA = view.tileFor(PEER_A) as unknown as FakeElement;
+    const healthA = view.getHealthEl(PEER_A) as unknown as FakeElement;
+    view.applyViewing(PEER_A);
+    expect(viewing).toEqual([]);
+
+    view.setPaused(PEER_A, true);
+    expect(healthA.textContent).toBe("paused");
+    expect(viewing).toEqual([{ peerId: PEER_A, want: false }]);
+
+    viewing.length = 0;
+    view.setPaused(PEER_A, false);
+    expect(healthA.textContent).toBe("");
+    expect(viewing).toEqual([{ peerId: PEER_A, want: true }]);
+
+    // Redundant unpause preserves live stats text; known offscreen=false is not overridden by unpause
+    healthA.textContent = "5ms · 60fps";
+    ctrl.setOnScreen(PEER_A, false);
+    viewing.length = 0;
+    view.setPaused(PEER_A, false);
+    expect(healthA.textContent).toBe("5ms · 60fps");
+    expect(viewing).toEqual([{ peerId: PEER_A, want: false }]);
+
+    // PiP overrides offscreen when unpaused
+    Object.defineProperty(globalThis.document, "pictureInPictureElement", { value: vA, configurable: true });
+    viewing.length = 0;
+    view.applyViewing(PEER_A);
+    expect(viewing).toEqual([{ peerId: PEER_A, want: true }]);
+    Object.defineProperty(globalThis.document, "pictureInPictureElement", { value: null, configurable: true });
+
+    // removeTile({ preservePaused: true }) retains pause and remounts with health="paused"
+    view.setPaused(PEER_A, true);
+    view.removeTile(PEER_A, { preservePaused: true });
+    expect(view.getVideo(PEER_A)).toBeUndefined();
+    expect(ctrl.isPaused(PEER_A)).toBe(true);
+    view.tileFor(PEER_A);
+    expect((view.getHealthEl(PEER_A) as unknown as FakeElement).textContent).toBe("paused");
+
+    // Unmounted preserved-paused peer: setPaused(false) notifies onViewingChange(true); removeTile() clears pause
+    view.removeTile(PEER_A, { preservePaused: true });
+    viewing.length = 0;
+    view.setPaused(PEER_A, false);
+    expect(ctrl.isPaused(PEER_A)).toBe(false);
+    expect(viewing).toEqual([{ peerId: PEER_A, want: true }]);
+
+    // removeTile(peerId) without preservePaused clears preserved pause even when tile is unmounted
+    view.tileFor(PEER_A);
+    view.setPaused(PEER_A, true);
+    view.removeTile(PEER_A, { preservePaused: true });
+    view.removeTile(PEER_A);
+    expect(ctrl.isPaused(PEER_A)).toBe(false);
+
+    // clearAll() prunes preserved paused peers even for already-unmounted tiles
+    view.tileFor(PEER_B);
+    view.setPaused(PEER_B, true);
+    view.removeTile(PEER_B, { preservePaused: true });
+    view.clearAll();
+    expect(ctrl.isPaused(PEER_B)).toBe(false);
+  });
 });

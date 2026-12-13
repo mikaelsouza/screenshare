@@ -228,4 +228,32 @@ describe("TileController", () => {
     expect(ctrl.getName("p2", "fallback")).toBe("fallback");
     expect(ctrl.listeningFor("p2")).toEqual({ volume: 1, muted: false });
   });
+
+  it("preserves paused peers across transient unregisterTile and prunes non-kept paused peers", () => {
+    const ctrl = new TileController();
+    ctrl.registerTile("p1");
+    ctrl.registerTile("p2");
+    ctrl.setOnScreen("p1", false);
+    ctrl.setPaused("p1", true);
+    ctrl.setPaused("p2", true);
+    ctrl.toggleStats("p1");
+    ctrl.toggleFocus("p1");
+
+    // Transient unmount keeps pausedPeers while clearing DOM-bound tile/stats/onScreen/focus state
+    expect(ctrl.unregisterTile("p1", true)).toEqual({ clearedFocus: true });
+    expect(ctrl.hasTile("p1")).toBe(false);
+    expect(ctrl.isStatsOpen("p1")).toBe(false);
+    expect(ctrl.isPaused("p1")).toBe(true);
+    expect(ctrl.shouldRequestVideo("p1", false)).toBe(false);
+
+    // Non-preserved unregisterTile clears paused state
+    expect(ctrl.unregisterTile("p2", false)).toEqual({ clearedFocus: false });
+    expect(ctrl.isPaused("p2")).toBe(false);
+
+    // prunePaused keeps only the provided peer IDs
+    ctrl.setPaused("p3", true);
+    ctrl.prunePaused(new Set(["p1"]));
+    expect(ctrl.isPaused("p1")).toBe(true);
+    expect(ctrl.isPaused("p3")).toBe(false);
+  });
 });
