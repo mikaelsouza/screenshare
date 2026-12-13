@@ -725,4 +725,67 @@ void describe("multi-sharer recovery (real Chrome E2E)", () => {
       await closeAll();
     }
   });
+
+  void it("tears down abruptly departed sharer without spurious viewer reconnectFresh or sharer PC storm in a 4-peer room", async () => {
+    const { peers, closeAll } = await openRoom(["alice", "bob", "carol", "dave"]);
+    const [alice, bob, carol, dave] = peers as [TestPeer, TestPeer, TestPeer, TestPeer];
+    try {
+      await startShare(alice);
+      await startShare(bob);
+      await assertAllSeeSharers(peers, [alice, bob], "abrupt-exit-init");
+
+      const readStats = (peer: TestPeer) =>
+        peer.page.evaluate(() => {
+          const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+          const ws = ctrl?.getStats();
+          const tiles = [...document.querySelectorAll<HTMLElement>('.tile:not([data-peer="__self"]) .tile-label')].map(
+            (el) => el.textContent ?? "",
+          );
+          return {
+            welcomes: ws?.welcomeSelfIds.length ?? 0,
+            errorCodes: ws?.errorCodes ?? [],
+            totalPcs: window.__pcs.length,
+            openPcs: window.__pcs.filter((p) => p.signalingState !== "closed").length,
+            roster: (document.getElementById("roster-btn")?.textContent ?? "").trim().replace(/\s+/g, " "),
+            tiles,
+          };
+        });
+
+      const beforeCarol = await readStats(carol);
+      const beforeDave = await readStats(dave);
+      const beforeAlice = await readStats(alice);
+
+      // Abruptly kill Bob's WS without sending state(false), then close Bob's PCs 30ms later
+      await bob.page.evaluate(() => {
+        const ctrl = Reflect.get(window, "__wsTestControl") as WsTestControl | undefined;
+        ctrl?.dropWebSocket(20_000);
+        setTimeout(() => {
+          for (const pc of window.__pcs) if (pc.signalingState !== "closed") pc.close();
+        }, 30);
+      });
+
+      // Wait 6.5s (past 5.5s VIEWER_STALL_RECOVERY_MS, inside 8.0s RECONNECT_GRACE_MS)
+      await sleep(6_500);
+
+      const afterCarol = await readStats(carol);
+      const afterDave = await readStats(dave);
+      const afterAlice = await readStats(alice);
+
+      assert.equal(afterCarol.welcomes, beforeCarol.welcomes, "Carol must NOT trigger spurious reconnectFresh() when Bob departs");
+      assert.equal(afterDave.welcomes, beforeDave.welcomes, "Dave must NOT trigger spurious reconnectFresh() when Bob departs");
+      assert.equal(afterCarol.totalPcs, beforeCarol.totalPcs, "Carol must NOT recreate Alice's healthy PC");
+      assert.equal(afterDave.totalPcs, beforeDave.totalPcs, "Dave must NOT recreate Alice's healthy PC");
+      assert.equal(afterAlice.totalPcs, beforeAlice.totalPcs, "Alice must NOT spawn zombie replacement PCs for departed Bob");
+      assert.equal(afterAlice.openPcs, 2, "Alice should hold exactly 2 open PCs (Carol + Dave)");
+      assert.deepEqual(afterAlice.errorCodes, [], `unexpected Alice signaling errors: ${afterAlice.errorCodes.join(",")}`);
+      assert.deepEqual(afterCarol.errorCodes, [], `unexpected Carol signaling errors: ${afterCarol.errorCodes.join(",")}`);
+      assert.equal(afterAlice.tiles.length, 0, "Alice must remove departed Bob's tile immediately");
+      assert.ok(afterAlice.roster.includes("3 in room") && afterAlice.roster.includes("1 sharing"), `unexpected Alice roster: ${afterAlice.roster}`);
+      assert.ok(afterCarol.roster.includes("3 in room") && afterCarol.roster.includes("1 sharing"), `unexpected Carol roster: ${afterCarol.roster}`);
+
+      await assertAllSeeSharers([alice, carol, dave], [alice], "abrupt-exit-alice-survives", 10_000);
+    } finally {
+      await closeAll();
+    }
+  });
 });

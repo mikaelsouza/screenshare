@@ -115,12 +115,18 @@ export class PeerLink {
       this.send({ k: "ice", candidate: { candidate: c.candidate, sdpMid: c.sdpMid, sdpMLineIndex: c.sdpMLineIndex, usernameFragment: c.usernameFragment } });
     };
     this.pc.onconnectionstatechange = () => {
-      // A network change (Wi-Fi to Ethernet, a VPN) can kill the path a link chose.
-      // Only the active sharer restarts ICE via SDP offer; viewers wait briefly via
-      // LinkStallWatchdog and escalate to room-level recovery if the sharer never offers.
-      if (this.pc.connectionState === "failed" && this.isSending) this.pc.restartIce();
-      this.syncWatchdog();
-      this.cb.onConnectionState(this.peerId, this.pc.connectionState);
+      const reported = this.pc.connectionState;
+      try {
+        this.cb.onConnectionState(this.peerId, reported);
+      } finally {
+        if (!this.isClosed()) {
+          // A network change (Wi-Fi to Ethernet, a VPN) can kill the path a link chose.
+          // Only the active sharer restarts ICE via SDP offer; viewers wait briefly via
+          // LinkStallWatchdog and escalate to room-level recovery if the sharer never offers.
+          if (reported === "failed" && this.pc.connectionState === "failed" && this.isSending) this.pc.restartIce();
+          this.syncWatchdog();
+        }
+      }
     };
     this.pc.ontrack = (ev) => this.onTrack(ev);
     this.pc.ondatachannel = (ev) => this.controlChannel.handleIncoming(ev.channel);

@@ -59,21 +59,11 @@ export class Mesh {
   private readonly cb: MeshCallbacks;
 
   constructor(selfId: PeerId, opts: MeshOptions, sendSignal: (to: PeerId, data: SignalData) => void, cb: MeshCallbacks) {
-    this.selfId = selfId;
-    this.opts = opts;
-    this.sendSignal = sendSignal;
-    this.cb = cb;
+    this.selfId = selfId; this.opts = opts; this.sendSignal = sendSignal; this.cb = cb;
   }
 
-  private attachCaptureBackground(
-    peerId: PeerId,
-    link: PeerLink,
-    capture: CaptureResult,
-    ensureControl = false,
-  ): void {
-    void link.attachCapture(capture, ensureControl).catch((err: unknown) => {
-      console.warn(`[mesh] attachCapture ${peerId}`, err);
-    });
+  private attachCaptureBackground(peerId: PeerId, link: PeerLink, capture: CaptureResult, ensureControl = false): void {
+    void link.attachCapture(capture, ensureControl).catch((err: unknown) => { console.warn(`[mesh] attachCapture ${peerId}`, err); });
   }
 
   private createLink(peerId: PeerId, answering: boolean): PeerLink {
@@ -83,27 +73,16 @@ export class Mesh {
     const wrappedCb: MeshCallbacks = {
       onRemoteStream: (id, stream) => this.cb.onRemoteStream(id, stream),
       onRemoteStreamGone: (id) => this.cb.onRemoteStreamGone(id),
-      onConnectionState: (id, state) => {
-        if (state === "connected") this.onLinkConnected(id);
-        this.cb.onConnectionState(id, state);
-      },
+      onConnectionState: (id, state) => { if (state === "connected") this.onLinkConnected(id); this.cb.onConnectionState(id, state); },
     };
-    const link = new PeerLink(
-      this.selfId,
-      peerId,
-      this.opts,
-      (data) => this.sendSignal(peerId, data),
-      wrappedCb,
-      createsControl,
-      {
-        getActiveViewerCount: () => this.activeViewerCount(),
-        onRemoteViewingChange: (want) => this.syncSendingBudgets(want ? undefined : peerId),
-        isRemoteSharing: () => this.members.get(peerId)?.sharing === true,
-        onRemoteClosed: () => this.handleRemoteClosed(peerId, link),
-        onStalled: () => this.handleLinkStalled(peerId, link),
-        onViewerFailed: () => this.handleViewerLinkFailed(peerId, link),
-      },
-    );
+    const link = new PeerLink(this.selfId, peerId, this.opts, (data) => this.sendSignal(peerId, data), wrappedCb, createsControl, {
+      getActiveViewerCount: () => this.activeViewerCount(),
+      onRemoteViewingChange: (want) => this.syncSendingBudgets(want ? undefined : peerId),
+      isRemoteSharing: () => this.members.get(peerId)?.sharing === true,
+      onRemoteClosed: () => this.handleRemoteClosed(peerId, link),
+      onStalled: () => this.handleLinkStalled(peerId, link),
+      onViewerFailed: () => this.handleViewerLinkFailed(peerId, link),
+    });
     const desired = this.desiredViewing.get(peerId);
     if (desired !== undefined) link.requestRemoteVideo(desired);
     return link;
@@ -140,7 +119,7 @@ export class Mesh {
   }
 
   private armMissingViewerTimer(peerId: PeerId, delayMs: number): void {
-    if (this.closed || !this.cb.onViewerLinkFailed || this.missingViewerTimers.has(peerId)) return;
+    if (this.closed || !this.cb.onViewerLinkFailed || this.missingViewerTimers.has(peerId) || this.links.has(peerId)) return;
     if (!this.members.get(peerId)?.sharing) return;
     this.missingViewerTimers.set(peerId, setTimeout(() => {
       this.missingViewerTimers.delete(peerId);
@@ -166,6 +145,7 @@ export class Mesh {
   }
 
   private onLinkConnected(peerId: PeerId): void {
+    this.clearMissingViewerTimer(peerId);
     const tracker = this.replaceState.get(peerId);
     if (tracker) { this.clearReplaceTimer(peerId); tracker.consecutive = 0; }
   }
@@ -222,19 +202,42 @@ export class Mesh {
     else this.scheduleReplaceTimer(peerId, tracker, delayMs, false);
   }
 
-  private handleRemoteClosed(peerId: PeerId, link: PeerLink): void {
-    if (this.links.get(peerId) !== link) return;
-    this.closeAndRetireLink(peerId, link);
-    if (!this.members.has(peerId)) return;
+  private finishSurvivingDeadLink(peerId: PeerId, threw: boolean): void {
+    if (this.links.has(peerId)) return;
     if (this.capture !== null) { this.scheduleLinkReplacement(peerId); return; }
-    this.cb.onRemoteStreamGone(peerId);
+    if (!threw) this.cb.onRemoteStreamGone(peerId);
     if (this.members.get(peerId)?.sharing) this.armMissingViewerTimer(peerId, VIEWER_STALL_RECOVERY_MS);
   }
 
-  private handleLinkStalled(peerId: PeerId, link: PeerLink): void {
-    if (this.links.get(peerId) !== link || !this.members.has(peerId) || this.capture === null) return;
+  private recoverDeadLink(peerId: PeerId, link: PeerLink): void {
+    const hadMember = this.members.has(peerId);
     this.closeAndRetireLink(peerId, link);
-    this.scheduleLinkReplacement(peerId);
+    let threw = false;
+    try {
+      this.cb.onConnectionState(peerId, "closed");
+    } catch (err) {
+      threw = true;
+      throw err;
+    } finally {
+      if (!this.closed) {
+        if (!this.members.has(peerId)) {
+          this.syncSendingBudgets();
+          if (hadMember && !threw) this.cb.onRemoteStreamGone(peerId);
+        } else {
+          this.finishSurvivingDeadLink(peerId, threw);
+        }
+      }
+    }
+  }
+
+  private handleRemoteClosed(peerId: PeerId, link: PeerLink): void {
+    if (this.closed || this.links.get(peerId) !== link) return;
+    this.recoverDeadLink(peerId, link);
+  }
+
+  private handleLinkStalled(peerId: PeerId, link: PeerLink): void {
+    if (this.closed || this.links.get(peerId) !== link || !this.members.has(peerId) || this.capture === null) return;
+    this.recoverDeadLink(peerId, link);
   }
 
   private handleViewerLinkFailed(peerId: PeerId, link: PeerLink): void {
@@ -504,17 +507,18 @@ export class Mesh {
     }
   }
 
-  /** True when every currently sharing remote member has a connected link. */
-  allSharingPeersConnected(): boolean {
+  /** True when every currently sharing remote member (outside `exclude`) has a connected link. */
+  allSharingPeersConnected(exclude?: { has(id: PeerId): boolean }): boolean {
     for (const [id, m] of this.members) {
+      if (exclude?.has(id)) continue;
       if (m.sharing && this.links.get(id)?.connectionState !== "connected") return false;
     }
     return true;
   }
 
-  /** True when viewing (not sharing) and at least one sharing peer lacks a connected link. */
-  hasUnhealthyViewerLink(): boolean {
-    return this.capture === null && !this.allSharingPeersConnected();
+  /** True when viewing (not sharing) and at least one sharing peer (outside `exclude`) lacks a connected link. */
+  hasUnhealthyViewerLink(exclude?: { has(id: PeerId): boolean }): boolean {
+    return this.capture === null && !this.allSharingPeersConnected(exclude);
   }
 
   /**

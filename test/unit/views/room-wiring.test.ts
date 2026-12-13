@@ -1198,6 +1198,221 @@ describe("room-wiring recent rooms integration", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("tears down abruptly departing peers cleanly without spurious viewer reconnectFresh, preserves recovery budget, and enforces stale/welcomeSeq/dispose guards", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-02T12:00:00Z"));
+    class FakeDc {
+      label = "control";
+      readyState = "open";
+      onopen: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      onmessage: ((e: { data: unknown }) => void) | null = null;
+      send(): void {}
+      close(): void { this.readyState = "closed"; }
+    }
+    class FakePc {
+      static instances: FakePc[] = [];
+      connectionState: RTCPeerConnectionState = "new";
+      signalingState: RTCSignalingState = "stable";
+      localDescription: RTCSessionDescriptionInit | null = null;
+      remoteDescription: RTCSessionDescriptionInit | null = null;
+      onnegotiationneeded: (() => void) | null = null;
+      onicecandidate: ((e: { candidate: null }) => void) | null = null;
+      onconnectionstatechange: (() => void) | null = null;
+      ontrack: ((e: { track: { kind: string; addEventListener: () => void }; receiver: object; streams: object[] }) => void) | null = null;
+      ondatachannel: ((e: { channel: FakeDc }) => void) | null = null;
+      constructor() { FakePc.instances.push(this); }
+      async setRemoteDescription(d: RTCSessionDescriptionInit): Promise<void> { this.remoteDescription = d; }
+      async createAnswer(): Promise<RTCSessionDescriptionInit> { return { type: "answer", sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\n" }; }
+      async setLocalDescription(d: RTCSessionDescriptionInit): Promise<void> { this.localDescription = d; }
+      async addIceCandidate(): Promise<void> {}
+      close(): void { this.signalingState = "closed"; this.connectionState = "closed"; }
+    }
+    vi.stubGlobal("RTCPeerConnection", FakePc);
+    try {
+      const h = makeWiringHarness({ code: "DPRT2345" });
+      let currentMesh: ReturnType<RoomWiringContext["state"]["getMesh"]> = null;
+      const peerLeftTimers = new Map<string, ReturnType<typeof setTimeout>>();
+      const reconnectFresh = vi.fn(() => true);
+      const removeTile = vi.fn();
+      const tileFor = vi.fn(() => ({ srcObject: null }));
+      // Deliberately do NOT delete peerLeftTimers inside teardownPeer to verify room-wiring owns clearing it!
+      const teardownPeer = vi.fn((peerId: string) => {
+        currentMesh?.removeMember(peerId);
+        h.session.members.delete(peerId);
+      });
+      const clientStub = { isReady: true, isFatal: false, syncSharing: vi.fn(), sendLiveSignal: vi.fn(), reconnectFresh };
+      const ctx: RoomWiringContext = {
+        controllers: {
+          session: h.session,
+          recentRooms: h.recentRooms,
+          invite: new InviteController({ onChange: vi.fn() }),
+          tileCtrl: new TileController(),
+          popovers: new PopoverToastController({ onJoinChipChange: vi.fn() }),
+        },
+        views: {
+          ui: { roomInput: { value: "" }, nameInput: { value: "Carol" }, roomNameInput: { value: "Carol" } } as unknown as UiElements,
+          tileView: {
+            videoPeerIds: () => [],
+            getVideo: () => undefined,
+            tileFor,
+            applyAudio: vi.fn(),
+            startPlayback: vi.fn(),
+            applyViewing: vi.fn(),
+            removeTile,
+            updateTileLabel: vi.fn(),
+            renderSelfPreview: vi.fn(),
+          } as unknown as TileView,
+          health: { start: vi.fn(), clearAll: vi.fn() } as unknown as RoomWiringContext["views"]["health"],
+          chat: { onMessage: vi.fn(), onRateLimited: vi.fn(), syncReady: vi.fn(), onFreshWelcome: vi.fn() },
+        },
+        state: {
+          peerLeftTimers,
+          getClient: () => clientStub as unknown as ReturnType<RoomWiringContext["state"]["getClient"]>,
+          getMesh: () => currentMesh,
+          setMesh: (m) => { currentMesh = m; },
+          getCapture: () => null,
+          isFocusedAndVisible: () => true,
+        },
+        actions: {
+          setStatus: vi.fn(),
+          setLobbyError: vi.fn(),
+          showTransientRoomNotice: vi.fn(),
+          scrubRoomUrl: vi.fn(),
+          teardownPeer,
+          renderInviteMenu: vi.fn(),
+          renderRoster: vi.fn(),
+          renderJoinChip: vi.fn(),
+          syncViewState: vi.fn(),
+          stopSharing: vi.fn().mockResolvedValue(undefined),
+          leaveRoom: vi.fn(),
+        },
+      };
+      const handlers = buildSignalingHandlers(ctx, "DPRT2345", h.session.joinGeneration, () => undefined);
+
+      // 1. Abrupt sharer exit (peer-left -> DC onclose) tears down Bob immediately with ZERO reconnectFresh and single teardownPeer
+      handlers.onWelcome(
+        "carol",
+        [
+          { id: "carol", name: "Carol", sharing: false },
+          { id: "alice", name: "Alice", sharing: true },
+          { id: "bob", name: "Bob", sharing: true },
+        ],
+        { host: false, locked: false },
+      );
+      await currentMesh!.handleSignal("alice", { k: "offer", sdp: "v=0\r\no=- 10 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcAlice = FakePc.instances.at(-1)!;
+      pcAlice.connectionState = "connected";
+      pcAlice.onconnectionstatechange?.();
+
+      await currentMesh!.handleSignal("bob", { k: "offer", sdp: "v=0\r\no=- 20 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcBob = FakePc.instances.at(-1)!;
+      pcBob.connectionState = "connected";
+      pcBob.onconnectionstatechange?.();
+      const dcBob = new FakeDc();
+      pcBob.ondatachannel?.({ channel: dcBob });
+
+      handlers.onPeerLeft("bob", false);
+      expect(peerLeftTimers.has("bob")).toBe(true);
+      dcBob.onclose?.();
+      expect(peerLeftTimers.has("bob")).toBe(false);
+      expect(teardownPeer).toHaveBeenCalledTimes(1);
+      expect(teardownPeer).toHaveBeenCalledWith("bob");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(reconnectFresh).not.toHaveBeenCalled();
+      expect(teardownPeer).toHaveBeenCalledTimes(1);
+
+      // 2. Abrupt departure via viewer-stall watchdog while in peerLeftTimers tears down once, zero reconnectFresh
+      handlers.onPeerJoined({ id: "bob2", name: "Bob2", sharing: true });
+      await currentMesh!.handleSignal("bob2", { k: "offer", sdp: "v=0\r\no=- 21 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcBob2 = FakePc.instances.at(-1)!;
+      pcBob2.connectionState = "connecting";
+      pcBob2.onconnectionstatechange?.();
+      handlers.onPeerJoined({ id: "bob2", name: "Bob2", sharing: true }, "bob2"); // enables allowViewerStall
+      handlers.onPeerLeft("bob2", false);
+      teardownPeer.mockClear();
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(teardownPeer).toHaveBeenCalledTimes(1);
+      expect(teardownPeer).toHaveBeenCalledWith("bob2");
+      expect(peerLeftTimers.has("bob2")).toBe(false);
+      expect(reconnectFresh).not.toHaveBeenCalled();
+
+      // 3. Broken sharer in peerLeftTimers must NOT reset viewerRejoinAttempts=0 (prevents bypassing MAX=2)
+      //    AND viewerRecoveryTimer skips departing sharer while still firing onPeerState(id, true) rearm!
+      handlers.onPeerJoined({ id: "broken", name: "Broken", sharing: true });
+      await currentMesh!.handleSignal("broken", { k: "offer", sdp: "v=0\r\no=- 30 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcBroken1 = FakePc.instances.at(-1)!;
+      pcBroken1.connectionState = "failed";
+      pcBroken1.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(2_500);
+      expect(reconnectFresh).toHaveBeenCalledTimes(1); // Attempt 1
+
+      // Fresh welcome after attempt 1; broken sharer fails inside 15s cooldown -> arms viewerRecoveryTimer
+      handlers.onWelcome(
+        "carol-2",
+        [
+          { id: "carol-2", name: "Carol", sharing: false },
+          { id: "alice", name: "Alice", sharing: true },
+          { id: "broken", name: "Broken", sharing: true },
+        ],
+        { host: false, locked: false },
+      );
+      await currentMesh!.handleSignal("alice", { k: "offer", sdp: "v=0\r\no=- 11 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcAlice2 = FakePc.instances.at(-1)!;
+      pcAlice2.connectionState = "connected";
+      pcAlice2.onconnectionstatechange?.();
+      await currentMesh!.handleSignal("broken", { k: "offer", sdp: "v=0\r\no=- 31 2 IN IP4 127.0.0.1\r\ns=-\r\nm=video 9\r\n" });
+      const pcBroken2 = FakePc.instances.at(-1)!;
+      pcBroken2.connectionState = "connecting";
+      pcBroken2.onconnectionstatechange?.();
+      // Force viewer-failed to arm 15s cooldown timer, advance 10s, then put broken into peerLeftTimers BEFORE cooldown expires at +15s
+      pcBroken2.connectionState = "failed";
+      pcBroken2.onconnectionstatechange?.();
+      await vi.advanceTimersByTimeAsync(2_500);
+      await vi.advanceTimersByTimeAsync(8_000);
+      pcBroken2.connectionState = "connecting";
+      handlers.onPeerLeft("broken", false);
+      // Cooldown expires 4.5s later (< 8s grace!) while broken is STILL in peerLeftTimers -> NO spurious reconnectFresh!
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(peerLeftTimers.has("broken")).toBe(true);
+      expect(reconnectFresh).toHaveBeenCalledTimes(1);
+
+      // onPeerState("broken", true) clears peerLeftTimers and rearms watchdog -> Attempt 2 fires!
+      handlers.onPeerState("broken", true);
+      await vi.advanceTimersByTimeAsync(5_500);
+      expect(reconnectFresh).toHaveBeenCalledTimes(2); // Attempt 2 (budget now exhausted)
+
+      // While broken is in peerLeftTimers, unrelated viewer join must NOT reset viewerRejoinAttempts=0
+      handlers.onPeerLeft("broken", false);
+      handlers.onPeerJoined({ id: "viewer-x", name: "ViewerX", sharing: false });
+      handlers.onPeerJoined({ id: "broken", name: "Broken", sharing: true }, "broken");
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(reconnectFresh).toHaveBeenCalledTimes(2);
+
+      // 4. Stale / replaced Mesh callbacks and in-place resume clearViewerRecoveryTimer + onDispose clear peerLeftTimers
+      const prevMesh = currentMesh!;
+      const pcStale = FakePc.instances.at(-1)!;
+      handlers.onPeerLeft("alice", false);
+      expect(peerLeftTimers.has("alice")).toBe(true);
+      handlers.onDispose?.();
+      expect(peerLeftTimers.size).toBe(0);
+      teardownPeer.mockClear();
+      removeTile.mockClear();
+      tileFor.mockClear();
+      // Even while state.getMesh() === prevMesh, disposed/stale guard blocks all 4 Mesh callbacks
+      pcStale.ontrack?.({ track: { kind: "video", addEventListener: () => {} }, receiver: {}, streams: [{ addEventListener: vi.fn() }] });
+      pcStale.connectionState = "failed";
+      pcStale.onconnectionstatechange?.();
+      expect(tileFor).not.toHaveBeenCalled();
+      expect(teardownPeer).not.toHaveBeenCalled();
+      prevMesh.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 });
 
 interface FakeRecentDomEl {
