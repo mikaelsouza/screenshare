@@ -57,6 +57,30 @@ export interface RoomWiringContext {
   };
 }
 
+function syncResumedPeer(
+  ctx: RoomWiringContext,
+  p: PeerInfo,
+  prevMemberIds: ReadonlySet<PeerId>,
+  prevMeshIds: ReadonlySet<PeerId>,
+  activeMesh: Mesh,
+  newPeers: PeerInfo[],
+): void {
+  const { session, tileCtrl, popovers } = ctx.controllers;
+  const { tileView } = ctx.views;
+  const wasKnown = prevMemberIds.has(p.id) || prevMeshIds.has(p.id);
+  tileCtrl.setName(p.id, p.name);
+  session.members.set(p.id, { name: p.name, sharing: p.sharing, host: p.host === true });
+  if (tileView.getVideo(p.id)) {
+    tileView.updateTileLabel(p.id, p.name);
+    if (!p.sharing) tileView.removeTile(p.id);
+  }
+  if (prevMeshIds.has(p.id)) activeMesh.setMemberSharing(p.id, p.sharing);
+  else newPeers.push(p);
+  if (!wasKnown && !popovers.wasRecentDeparture(p.id)) {
+    popovers.enqueueArrivalUnchecked({ id: p.id, name: p.name });
+  }
+}
+
 function handleInPlaceResume(
   ctx: RoomWiringContext,
   code: string,
@@ -65,7 +89,7 @@ function handleInPlaceResume(
   room: RoomInfo,
   activeMesh: Mesh,
 ): void {
-  const { session, tileCtrl, popovers } = ctx.controllers;
+  const { session, popovers } = ctx.controllers;
   const { tileView } = ctx.views;
   const { state, actions } = ctx;
   session.isHost = room.host;
@@ -82,30 +106,23 @@ function handleInPlaceResume(
     }
   }
 
-  session.members.clear();
-  for (const p of peers) {
-    if (p.id === selfIdFromServer) continue;
-    const wasKnown = prevMemberIds.has(p.id) || prevMeshIds.has(p.id);
-    tileCtrl.setName(p.id, p.name);
-    session.members.set(p.id, { name: p.name, sharing: p.sharing, host: p.host === true });
-    if (tileView.getVideo(p.id)) {
-      tileView.updateTileLabel(p.id, p.name);
-      if (!p.sharing) tileView.removeTile(p.id);
-    }
-    if (!prevMeshIds.has(p.id)) activeMesh.addMember(p.id, p.sharing);
-    else activeMesh.setMemberSharing(p.id, p.sharing);
-    if (!wasKnown && !popovers.wasRecentDeparture(p.id)) {
-      popovers.enqueueArrivalUnchecked({ id: p.id, name: p.name });
-    }
-  }
-  actions.renderJoinChip();
-  if (popovers.joinChipArrivals.length > 0) popovers.armJoinChipTimer(state.isFocusedAndVisible());
-
   const cap = state.getCapture();
   if (cap) {
     state.getClient()?.setSharing(true);
     if (!tileView.getVideo(SELF_TILE)) tileView.renderSelfPreview(cap.stream);
   }
+
+  session.members.clear();
+  const newPeers: PeerInfo[] = [];
+  for (const p of peers) {
+    if (p.id === selfIdFromServer) continue;
+    syncResumedPeer(ctx, p, prevMemberIds, prevMeshIds, activeMesh, newPeers);
+  }
+  activeMesh.reconcileAfterResume();
+  for (const p of newPeers) activeMesh.addMember(p.id, p.sharing);
+  actions.renderJoinChip();
+  if (popovers.joinChipArrivals.length > 0) popovers.armJoinChipTimer(state.isFocusedAndVisible());
+
   actions.setStatus(session.connectedRoomStatusText(code), "info");
 }
 
@@ -281,6 +298,7 @@ export function buildSignalingHandlers(
         if (activeMesh.memberIds().includes(peer.id)) {
           if (!peer.sharing) tileView.removeTile(peer.id);
           activeMesh.setMemberSharing(peer.id, peer.sharing);
+          if (replaces === peer.id) activeMesh.reconnectPeerIfUnhealthy(peer.id);
         } else {
           activeMesh.addMember(peer.id, peer.sharing);
         }

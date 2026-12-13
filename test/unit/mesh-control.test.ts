@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { type ControlMessage, ControlRateLimiter, parseControlMessage } from "@src/mesh-control";
+import {
+  type ControlMessage, ControlRateLimiter, isIncompatibleSdpError, LinkStallWatchdog,
+  parseControlMessage, parseSdpSessionId, PendingIceBuffer, sdpHasDataChannel, sdpMediaLineCount,
+} from "@src/mesh-control";
 
 describe("mesh-control", () => {
   it("enforces exact 256-byte length boundary on parseControlMessage", () => {
@@ -120,6 +123,218 @@ describe("mesh-control", () => {
       } finally {
         nowSpy.mockRestore();
       }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("parses SDP origin session IDs, data channels, media sections, and incompatible SDP errors", () => {
+    const sdp = [
+      "v=0",
+      "o=- 4912387419283741 2 IN IP4 127.0.0.1",
+      "s=-",
+      "m=video 9 UDP/TLS/RTP/SAVPF 96",
+      "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+      "m=application 9 UDP/DTLS/SCTP webrtc-datachannel",
+    ].join("\r\n");
+
+    expect(parseSdpSessionId(sdp)).toBe("4912387419283741");
+    expect(parseSdpSessionId("v=0\r\no=alice   777 2 IN IP4 127.0.0.1\r\n")).toBe("777");
+    expect(parseSdpSessionId("v=0\r\no=-\t777 2 IN IP4 127.0.0.1\r\n")).toBe("777");
+    expect(parseSdpSessionId("v=0\r\nfoo=bar 123\r\n")).toBeNull();
+    expect(parseSdpSessionId("v=0\r\no=-\r\ns=-\r\n")).toBeNull();
+    expect(parseSdpSessionId("v=0\r\ns=-\r\n")).toBeNull();
+    expect(sdpHasDataChannel(sdp)).toBe(true);
+    expect(sdpHasDataChannel("v=0\r\na=note m=application\r\n")).toBe(false);
+    expect(sdpHasDataChannel("v=0\r\nm=video 9\r\n")).toBe(false);
+    expect(sdpMediaLineCount(sdp)).toBe(3);
+    expect(sdpMediaLineCount("v=0\r\na=note m=video 9\r\nm=video 9\r\n")).toBe(1);
+    expect(sdpMediaLineCount("v=0\r\n")).toBe(0);
+
+    const accessErr = new Error("mismatch");
+    accessErr.name = "InvalidAccessError";
+    const modErr = new Error("mismatch");
+    modErr.name = "InvalidModificationError";
+    expect(isIncompatibleSdpError(accessErr)).toBe(true);
+    expect(isIncompatibleSdpError(modErr)).toBe(true);
+    expect(isIncompatibleSdpError(new Error("The order of m-lines does not match"))).toBe(true);
+    expect(isIncompatibleSdpError(new Error("bad sdp"))).toBe(false);
+    expect(isIncompatibleSdpError("not-an-error")).toBe(false);
+    expect(isIncompatibleSdpError({ name: "InvalidAccessError", message: "m-lines" })).toBe(false);
+  });
+
+  it("caps PendingIceBuffer at 64 entries and drains or clears cleanly", () => {
+    const buf = new PendingIceBuffer();
+    expect(buf.drain()).toEqual([]);
+    for (let i = 0; i < 70; i++) {
+      buf.push({ candidate: `cand-${i}`, sdpMid: "0", sdpMLineIndex: 0 });
+    }
+    const drained = buf.drain();
+    expect(drained).toHaveLength(64);
+    expect(drained[0]?.candidate).toBe("cand-0");
+    expect(drained[63]?.candidate).toBe("cand-63");
+    expect(buf.drain()).toEqual([]);
+
+    buf.push({ candidate: "temp", sdpMid: "0", sdpMLineIndex: 0 });
+    buf.clear();
+    expect(buf.drain()).toEqual([]);
+  });
+
+  it("escalates stalled sender links from ICE restart to link replacement and retries then escalates unanswered offers even when connected", async () => {
+    vi.useFakeTimers();
+    try {
+      const onRestartIce = vi.fn();
+      const onOfferTimeout = vi.fn();
+      const onEscalateReplace = vi.fn();
+      const dog = new LinkStallWatchdog({ onRestartIce, onOfferTimeout, onEscalateReplace });
+
+      // 1. Connected + have-local-offer arms offer timeout (5s) -> retries once, then escalates to replace at +5s even without external sync
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "connected", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(onOfferTimeout).not.toHaveBeenCalled();
+      expect(onEscalateReplace).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(onOfferTimeout).toHaveBeenCalledTimes(1);
+      expect(onEscalateReplace).not.toHaveBeenCalled();
+
+      // Even if rollback failed / state stayed have-local-offer, watchdog re-armed and escalates at +5s
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onOfferTimeout).toHaveBeenCalledTimes(1);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(1);
+
+      // Once offerRetries >= 2, syncing again in have-local-offer does not spin forever
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "connected", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onOfferTimeout).toHaveBeenCalledTimes(1);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(1);
+
+      // Reaching connected && stable clears armed timers and resets offerRetries
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "connected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "connected", signalingState: "have-local-offer", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      // Transitioning to connected+stable mid-timer cancels the pending offer timer
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: true,
+        connectionState: "connected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(onOfferTimeout).toHaveBeenCalledTimes(1);
+
+      // 2. Polite mutual sharer staggers initial ICE restart to 5.5s, then escalates to replace at +4s
+      dog.sync({
+        closed: false, isSending: true, polite: true, remoteSharing: true,
+        connectionState: "new", signalingState: "stable", hasRemoteDescription: true,
+      });
+      // Re-syncing in the same mode does not reset the pending timer
+      await vi.advanceTimersByTimeAsync(4_500);
+      dog.sync({
+        closed: false, isSending: true, polite: true, remoteSharing: true,
+        connectionState: "new", signalingState: "stable", hasRemoteDescription: true,
+      });
+      expect(onRestartIce).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(onRestartIce).toHaveBeenCalledTimes(1);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(1);
+
+      // On recoveryStep === 1 (already restarted once), re-arming connect uses 4s (not 5.5s stagger)
+      dog.clear();
+      dog.sync({
+        closed: false, isSending: true, polite: true, remoteSharing: true,
+        connectionState: "new", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      // Once at recoveryStep >= 2, syncing again does not schedule more restarts until connected
+      dog.sync({
+        closed: false, isSending: true, polite: true, remoteSharing: true,
+        connectionState: "new", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onRestartIce).toHaveBeenCalledTimes(1);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      // Reaching connected resets recoveryStep; polite peer with remoteSharing=false uses 4s (no stagger)
+      dog.sync({
+        closed: false, isSending: true, polite: true, remoteSharing: false,
+        connectionState: "connected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: true, polite: true, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(onRestartIce).toHaveBeenCalledTimes(2);
+
+      // Non-stable signalingState (have-remote-offer) or missing remoteDescription clears active timer
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "new", signalingState: "have-remote-offer", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "new", signalingState: "stable", hasRemoteDescription: false,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      // Syncing with closed: true cancels an active timer; syncing with isSending: false cancels an active timer
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: true, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.sync({
+        closed: false, isSending: false, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      // Arm a fresh active timeout immediately before dog.close() and verify close() cancels it and resets step counters
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      dog.close();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(onRestartIce).toHaveBeenCalledTimes(2);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+
+      // Because close() reset recoveryStep to 0, re-arming fires onRestartIce (not onEscalateReplace)
+      dog.sync({
+        closed: false, isSending: true, polite: false, remoteSharing: false,
+        connectionState: "disconnected", signalingState: "stable", hasRemoteDescription: true,
+      });
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(onRestartIce).toHaveBeenCalledTimes(3);
+      expect(onEscalateReplace).toHaveBeenCalledTimes(2);
+      dog.close();
     } finally {
       vi.useRealTimers();
     }

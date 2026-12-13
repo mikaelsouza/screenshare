@@ -714,6 +714,106 @@ describe("room-wiring recent rooms integration", () => {
       { minimalInput: true },
     );
   });
+
+  it("reconciles mesh links on in-place resume (sending setSharing before offers) and reconnects unhealthy links on same-id peer-joined", () => {
+    const callOrder: string[] = [];
+    const setSharing = vi.fn((sharing: boolean) => callOrder.push(`setSharing:${String(sharing)}`));
+    const activeMesh = {
+      memberIds: vi.fn(() => ["peer-b"]),
+      peers: vi.fn(() => ["peer-b"]),
+      addMember: vi.fn((id: string) => callOrder.push(`addMember:${id}`)),
+      setMemberSharing: vi.fn((id: string, sharing: boolean) => callOrder.push(`setMemberSharing:${id}:${String(sharing)}`)),
+      reconcileAfterResume: vi.fn(() => callOrder.push("reconcileAfterResume")),
+      reconnectPeerIfUnhealthy: vi.fn((id: string) => callOrder.push(`reconnectPeerIfUnhealthy:${id}`)),
+      close: vi.fn(),
+    };
+
+    const h = makeWiringHarness({ code: "RSMN2345" });
+    h.session.selfId = "self-1";
+    const cap = { stream: {} as MediaStream, video: {} as MediaStreamTrack, audio: null };
+    const ctx: RoomWiringContext = {
+      controllers: {
+        session: h.session,
+        recentRooms: h.recentRooms,
+        invite: new InviteController({ onChange: vi.fn() }),
+        tileCtrl: new TileController(),
+        popovers: new PopoverToastController({ onJoinChipChange: vi.fn() }),
+      },
+      views: {
+        ui: {
+          roomInput: { value: "RSMN2345" },
+          nameInput: { value: "Alice" },
+          roomNameInput: { value: "Alice" },
+        } as unknown as UiElements,
+        tileView: {
+          videoPeerIds: () => [],
+          getVideo: () => undefined,
+          removeTile: vi.fn(),
+          updateTileLabel: vi.fn(),
+          renderSelfPreview: vi.fn(),
+        } as unknown as TileView,
+        health: { start: vi.fn(), clearAll: vi.fn() } as unknown as RoomWiringContext["views"]["health"],
+        chat: {
+          onMessage: vi.fn(),
+          onRateLimited: vi.fn(),
+          syncReady: vi.fn(),
+          onFreshWelcome: vi.fn(),
+        },
+      },
+      state: {
+        peerLeftTimers: new Map(),
+        getClient: () =>
+          ({ isReady: true, isFatal: false, setSharing, signal: vi.fn() }) as unknown as ReturnType<
+            RoomWiringContext["state"]["getClient"]
+          >,
+        getMesh: () => activeMesh as unknown as ReturnType<RoomWiringContext["state"]["getMesh"]>,
+        setMesh: vi.fn(),
+        getCapture: () => cap,
+        isFocusedAndVisible: () => true,
+      },
+      actions: {
+        setStatus: vi.fn(),
+        setLobbyError: vi.fn(),
+        showTransientRoomNotice: vi.fn(),
+        scrubRoomUrl: vi.fn(),
+        teardownPeer: vi.fn(),
+        renderInviteMenu: vi.fn(),
+        renderRoster: vi.fn(),
+        renderJoinChip: vi.fn(),
+        syncViewState: vi.fn(),
+        stopSharing: vi.fn().mockResolvedValue(undefined),
+        leaveRoom: vi.fn(),
+      },
+    };
+    const handlers = buildSignalingHandlers(ctx, "RSMN2345", h.session.joinGeneration, () => undefined);
+
+    // 1. In-place resume (same selfId): setSharing(true) runs first, existing peers reconcile BEFORE newly joined peers are added (no double-PC churn)
+    handlers.onWelcome(
+      "self-1",
+      [
+        { id: "self-1", name: "Alice", sharing: true },
+        { id: "peer-b", name: "Bob", sharing: true },
+        { id: "peer-c", name: "Carol", sharing: false },
+      ],
+      { host: true, locked: false },
+    );
+    expect(callOrder).toEqual([
+      "setSharing:true",
+      "setMemberSharing:peer-b:true",
+      "reconcileAfterResume",
+      "addMember:peer-c",
+    ]);
+
+    // 2. peer-joined with replaces === peer.id invokes reconnectPeerIfUnhealthy
+    callOrder.length = 0;
+    handlers.onPeerJoined({ id: "peer-b", name: "Bob", sharing: true }, "peer-b");
+    expect(activeMesh.reconnectPeerIfUnhealthy).toHaveBeenCalledWith("peer-b");
+
+    // 3. peer-joined without same-id replaces does NOT call reconnectPeerIfUnhealthy
+    activeMesh.reconnectPeerIfUnhealthy.mockClear();
+    handlers.onPeerJoined({ id: "peer-b", name: "Bob", sharing: true }, undefined);
+    expect(activeMesh.reconnectPeerIfUnhealthy).not.toHaveBeenCalled();
+  });
 });
 
 interface FakeRecentDomEl {
