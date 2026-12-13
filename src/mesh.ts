@@ -11,15 +11,32 @@
 
 import type { PeerId, SignalData } from "@shared/protocol";
 import type { CaptureResult, QualityPreset } from "./capture";
-import { type MeshCallbacks, type MeshOptions, parseControlMessage } from "./mesh-control";
+import {
+  type MeshCallbacks, type MeshOptions, parseControlMessage, parseSdpSessionId,
+  sdpHasDataChannel, sdpMediaLineCount,
+} from "./mesh-control";
 import { PeerLink } from "./peer-link";
 import type { CodecName, DegradationMode } from "./quality";
 
 export { type MeshCallbacks, type MeshOptions, parseControlMessage };
 
+const MAX_RETIRED_SIDS = 8;
+const REPLACE_WINDOW_MS = 10_000;
+const MAX_AUTO_REPLACEMENTS = 6;
+/** Fresh initial offers carry at most video + audio + optional control data channel. */
+const MAX_INITIAL_OFFER_MLINES = 3;
+
+interface ReplaceTracker {
+  windowCount: number;
+  windowStart: number;
+  consecutive: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export class Mesh {
   private readonly links = new Map<PeerId, PeerLink>();
   private capture: CaptureResult | null = null;
+  private captureSeq = 0;
   /**
    * Everyone else in the room, and whether they are sharing.
    *
@@ -30,6 +47,9 @@ export class Mesh {
    * other's IP for no reason.
    */
   private readonly members = new Map<PeerId, { sharing: boolean }>();
+  private readonly retiredRemoteSids = new Map<PeerId, string[]>();
+  private readonly replaceState = new Map<PeerId, ReplaceTracker>();
+  private readonly peerSignalQueues = new Map<PeerId, Promise<void>>();
   private readonly selfId: PeerId;
   private readonly opts: MeshOptions;
   private readonly sendSignal: (to: PeerId, data: SignalData) => void;
@@ -40,6 +60,47 @@ export class Mesh {
     this.opts = opts;
     this.sendSignal = sendSignal;
     this.cb = cb;
+  }
+
+  private attachCaptureBackground(
+    peerId: PeerId,
+    link: PeerLink,
+    capture: CaptureResult,
+    ensureControl = false,
+  ): void {
+    void link.attachCapture(capture, ensureControl).catch((err: unknown) => {
+      console.warn(`[mesh] attachCapture ${peerId}`, err);
+    });
+  }
+
+  private createLink(peerId: PeerId, answering: boolean): PeerLink {
+    // The initiator opens the control channel, unless the other side is sharing
+    // too and may be initiating as well; then the id order picks one of us.
+    const createsControl = !answering && (this.members.get(peerId)?.sharing !== true || this.selfId >= peerId);
+    const wrappedCb: MeshCallbacks = {
+      onRemoteStream: (id, stream) => this.cb.onRemoteStream(id, stream),
+      onRemoteStreamGone: (id) => this.cb.onRemoteStreamGone(id),
+      onConnectionState: (id, state) => {
+        if (state === "connected") this.onLinkConnected(id);
+        this.cb.onConnectionState(id, state);
+      },
+    };
+    const link = new PeerLink(
+      this.selfId,
+      peerId,
+      this.opts,
+      (data) => this.sendSignal(peerId, data),
+      wrappedCb,
+      createsControl,
+      {
+        getActiveViewerCount: () => this.activeViewerCount(),
+        onRemoteViewingChange: (want) => this.syncSendingBudgets(want ? undefined : peerId),
+        isRemoteSharing: () => this.members.get(peerId)?.sharing === true,
+        onRemoteClosed: () => this.handleRemoteClosed(peerId, link),
+        onStalled: () => this.handleLinkStalled(peerId, link),
+      },
+    );
+    return link;
   }
 
   /**
@@ -53,33 +114,152 @@ export class Mesh {
    */
   addPeer(peerId: PeerId, answering = false): void {
     if (peerId === this.selfId || this.links.has(peerId)) return;
-    // The initiator opens the control channel, unless the other side is sharing
-    // too and may be initiating as well; then the id order picks one of us.
-    const createsControl = !answering && (this.members.get(peerId)?.sharing !== true || this.selfId >= peerId);
-    const link = new PeerLink(
-      this.selfId,
-      peerId,
-      this.opts,
-      (data) => this.sendSignal(peerId, data),
-      this.cb,
-      createsControl,
-      {
-        getActiveViewerCount: () => this.activeViewerCount(),
-        onRemoteViewingChange: (want) => this.syncSendingBudgets(want ? undefined : peerId),
-      },
-    );
+    const link = this.createLink(peerId, answering);
     this.links.set(peerId, link);
     if (this.capture) {
-      void link.attachCapture(this.capture);
+      this.attachCaptureBackground(peerId, link, this.capture);
       this.syncSendingBudgets(peerId);
     }
   }
 
+  private retireRemoteSid(peerId: PeerId, sid: string | null): void {
+    if (sid === null) return;
+    const list = this.retiredRemoteSids.get(peerId) ?? [];
+    if (!list.includes(sid)) {
+      list.push(sid);
+      if (list.length > MAX_RETIRED_SIDS) list.shift();
+      this.retiredRemoteSids.set(peerId, list);
+    }
+  }
+
+  private isRetiredRemoteSid(peerId: PeerId, sid: string): boolean {
+    return this.retiredRemoteSids.get(peerId)?.includes(sid) === true;
+  }
+
+  private clearReplaceTimer(peerId: PeerId): void {
+    const tracker = this.replaceState.get(peerId);
+    if (tracker?.timer) {
+      clearTimeout(tracker.timer);
+      tracker.timer = null;
+    }
+  }
+
+  private onLinkConnected(peerId: PeerId): void {
+    const tracker = this.replaceState.get(peerId);
+    if (!tracker) return;
+    if (tracker.timer) {
+      clearTimeout(tracker.timer);
+      tracker.timer = null;
+    }
+    tracker.consecutive = 0;
+  }
+
+  private resetReplaceState(peerId: PeerId): void {
+    this.clearReplaceTimer(peerId);
+    this.replaceState.delete(peerId);
+  }
+
+  private closeAndRetireLink(peerId: PeerId, link: PeerLink, skipRetireSid: string | null = null): void {
+    const prevSid = link.getRemoteSessionId();
+    if (prevSid !== null && prevSid !== skipRetireSid) this.retireRemoteSid(peerId, prevSid);
+    link.close();
+    if (this.links.get(peerId) === link) this.links.delete(peerId);
+  }
+
+  private recreateLinkForCapture(peerId: PeerId): void {
+    if (!this.members.has(peerId) || this.capture === null || this.links.has(peerId)) return;
+    this.addPeer(peerId);
+  }
+
+  private consumeReplaceBudget(peerId: PeerId): { allowed: boolean; delayMs: number } {
+    const now = Date.now();
+    const prev = this.replaceState.get(peerId);
+    const inWindow = prev !== undefined && now - prev.windowStart < REPLACE_WINDOW_MS;
+    const windowCount = inWindow ? prev.windowCount : 0;
+    const windowStart = inWindow ? prev.windowStart : now;
+    const consecutive = inWindow ? prev.consecutive : 0;
+    if (windowCount >= MAX_AUTO_REPLACEMENTS) return { allowed: false, delayMs: 0 };
+    const delayMs = consecutive === 0 ? 0 : Math.min(4_000, 500 * (2 ** (consecutive - 1)));
+    this.replaceState.set(peerId, {
+      windowCount: windowCount + 1,
+      windowStart,
+      consecutive: consecutive + 1,
+      timer: prev?.timer ?? null,
+    });
+    return { allowed: true, delayMs };
+  }
+
+  private scheduleLinkReplacement(peerId: PeerId): void {
+    const existingTracker = this.replaceState.get(peerId);
+    if (existingTracker?.timer) return;
+    const budget = this.consumeReplaceBudget(peerId);
+    if (!budget.allowed) return;
+    if (budget.delayMs === 0) {
+      this.recreateLinkForCapture(peerId);
+      return;
+    }
+    const tracker = this.replaceState.get(peerId);
+    if (!tracker) return;
+    tracker.timer = setTimeout(() => {
+      tracker.timer = null;
+      this.recreateLinkForCapture(peerId);
+    }, budget.delayMs);
+  }
+
+  private handleRemoteClosed(peerId: PeerId, link: PeerLink): void {
+    if (this.links.get(peerId) !== link) return;
+    this.closeAndRetireLink(peerId, link);
+    if (!this.members.has(peerId)) return;
+    if (this.capture !== null) {
+      this.scheduleLinkReplacement(peerId);
+      return;
+    }
+    this.cb.onRemoteStreamGone(peerId);
+  }
+
+  private handleLinkStalled(peerId: PeerId, link: PeerLink): void {
+    if (this.links.get(peerId) !== link || !this.members.has(peerId) || this.capture === null) return;
+    this.closeAndRetireLink(peerId, link);
+    this.scheduleLinkReplacement(peerId);
+  }
+
+  private async replaceLinkForOffer(peerId: PeerId, sdp: string): Promise<void> {
+    const seqBefore = this.captureSeq;
+    const incomingSid = parseSdpSessionId(sdp);
+    const existing = this.links.get(peerId);
+    if (existing) this.closeAndRetireLink(peerId, existing, incomingSid);
+    this.clearReplaceTimer(peerId);
+    const replacement = this.createLink(peerId, true);
+    this.links.set(peerId, replacement);
+    await replacement.handleSignal({ k: "offer", sdp });
+    if (this.links.get(peerId) !== replacement || this.capture === null) return;
+    const needControl = !sdpHasDataChannel(sdp) && this.selfId >= peerId;
+    if (this.captureSeq === seqBefore) {
+      this.attachCaptureBackground(peerId, replacement, this.capture, needControl);
+      this.syncSendingBudgets(peerId);
+    } else if (needControl) {
+      replacement.ensureControlChannel();
+    }
+  }
+
+  private async handleIncompatibleOffer(peerId: PeerId, link: PeerLink, sdp: string): Promise<void> {
+    if (this.links.get(peerId) !== link || !this.members.has(peerId) || !this.wantsLink(peerId)) return;
+    if (sdpMediaLineCount(sdp) > MAX_INITIAL_OFFER_MLINES) {
+      if (this.capture !== null) {
+        this.closeAndRetireLink(peerId, link);
+        this.scheduleLinkReplacement(peerId);
+      }
+      return;
+    }
+    if (!this.consumeReplaceBudget(peerId).allowed) return;
+    await this.replaceLinkForOffer(peerId, sdp);
+  }
+
   removePeer(peerId: PeerId): void {
+    this.resetReplaceState(peerId);
     const link = this.links.get(peerId);
     if (!link) return;
-    link.close();
-    this.links.delete(peerId);
+    this.closeAndRetireLink(peerId, link);
     this.cb.onRemoteStreamGone(peerId);
     if (this.capture !== null && this.links.size > 0) this.syncSendingBudgets();
   }
@@ -113,6 +293,8 @@ export class Mesh {
 
   removeMember(peerId: PeerId): void {
     this.members.delete(peerId);
+    this.retiredRemoteSids.delete(peerId);
+    this.peerSignalQueues.delete(peerId);
     this.removePeer(peerId);
   }
 
@@ -129,6 +311,10 @@ export class Mesh {
       // If the link stayed open while they stopped and resumed via replaceTrack,
       // ontrack will not fire again — re-emit the retained stream so the UI remounts the tile.
       this.links.get(peerId)?.reemitRemoteStream();
+    } else if (!sharing && this.capture !== null) {
+      // If we recreated a link before peer-state(false) arrived, the polite side
+      // deferred control channel creation to them — open it now if SDP has no control section.
+      this.links.get(peerId)?.ensureControlChannel();
     }
   }
 
@@ -136,21 +322,137 @@ export class Mesh {
     return this.capture !== null || this.members.get(peerId)?.sharing === true;
   }
 
-  async handleSignal(from: PeerId, data: SignalData): Promise<void> {
-    if (!this.members.has(from)) return;
-    // The sharer's link on this side is created by its first offer. A sharer
-    // announces sharing before it offers, and the server relays in order, so its
-    // peer-state is already here. The server only relays signals from peers joined
-    // to this room.
-    if (!this.links.has(from)) {
-      // Only an offer starts a link, and only from someone sharing (or to us while we
-      // share). A late candidate or answer for a link we already closed would
-      // otherwise bring it back as a zombie with no control channel.
-      if (data.k !== "offer") return;
-      if (!this.capture && this.members.get(from)?.sharing !== true) return;
-      this.addPeer(from, true);
+  private async handleOfferSignal(from: PeerId, sdp: string): Promise<void> {
+    const incomingSid = parseSdpSessionId(sdp);
+    if (incomingSid !== null && this.isRetiredRemoteSid(from, incomingSid)) return;
+    const isRenegotiationOffer = sdpMediaLineCount(sdp) > MAX_INITIAL_OFFER_MLINES;
+    const existing = this.links.get(from);
+    if (!existing) {
+      if (!this.wantsLink(from)) return;
+      if (isRenegotiationOffer) {
+        if (this.capture !== null) this.scheduleLinkReplacement(from);
+        return;
+      }
+      await this.replaceLinkForOffer(from, sdp);
+      return;
     }
-    await this.links.get(from)?.handleSignal(data);
+    const currentSid = existing.getRemoteSessionId();
+    if (currentSid === null) {
+      if (isRenegotiationOffer) return;
+      if ((await existing.handleSignal({ k: "offer", sdp })) === "incompatible-offer") {
+        await this.handleIncompatibleOffer(from, existing, sdp);
+      }
+      return;
+    }
+    if (incomingSid !== null && incomingSid !== currentSid) {
+      if (isRenegotiationOffer || !this.consumeReplaceBudget(from).allowed) return;
+      await this.replaceLinkForOffer(from, sdp);
+      return;
+    }
+    if ((await existing.handleSignal({ k: "offer", sdp })) === "incompatible-offer") {
+      await this.handleIncompatibleOffer(from, existing, sdp);
+    }
+  }
+
+  private handleMismatchedAnswerSid(from: PeerId, existing: PeerLink, incomingSid: string): void {
+    if (this.capture === null) return;
+    if (existing.connectionState === "connected") {
+      this.retireRemoteSid(from, incomingSid);
+      return;
+    }
+    this.closeAndRetireLink(from, existing);
+    this.scheduleLinkReplacement(from);
+  }
+
+  private async handleAnswerSignal(from: PeerId, sdp: string): Promise<void> {
+    const incomingSid = parseSdpSessionId(sdp);
+    const existing = this.links.get(from);
+    if (!existing) {
+      if (this.capture !== null) this.retireRemoteSid(from, incomingSid);
+      return;
+    }
+    if (incomingSid !== null && this.isRetiredRemoteSid(from, incomingSid)) return;
+    const currentSid = existing.getRemoteSessionId();
+    if (currentSid !== null && incomingSid !== null && incomingSid !== currentSid) {
+      this.handleMismatchedAnswerSid(from, existing, incomingSid);
+      return;
+    }
+    if (
+      this.capture !== null &&
+      currentSid === null &&
+      incomingSid !== null &&
+      existing.signalingState === "stable" &&
+      !existing.isNegotiatingOffer()
+    ) {
+      this.retireRemoteSid(from, incomingSid);
+      return;
+    }
+    await existing.handleSignal({ k: "answer", sdp });
+  }
+
+  private enqueuePeerSignal(from: PeerId, op: () => Promise<void>): Promise<void> {
+    const prev = this.peerSignalQueues.get(from);
+    const run = prev === undefined ? op() : prev.then(op);
+    const settled = run.catch(() => {});
+    this.peerSignalQueues.set(from, settled);
+    void settled.then(() => {
+      if (this.peerSignalQueues.get(from) === settled) this.peerSignalQueues.delete(from);
+    });
+    return run;
+  }
+
+  handleSignal(from: PeerId, data: SignalData): Promise<void> {
+    return this.enqueuePeerSignal(from, async () => {
+      if (!this.members.has(from)) return;
+      // The sharer's link on this side is created by its first offer. A sharer
+      // announces sharing before it offers, and the server relays in order, so its
+      // peer-state is already here. The server only relays signals from peers joined
+      // to this room.
+      if (data.k === "offer") return this.handleOfferSignal(from, data.sdp);
+      if (data.k === "answer") return this.handleAnswerSignal(from, data.sdp);
+      await this.links.get(from)?.handleSignal(data);
+    });
+  }
+
+  /**
+   * Reconcile links after an in-place WebSocket resume (`resume: true`, same selfId).
+   * Healthy connected links continue uninterrupted; dead or torn-down links are
+   * dropped and re-offered if we are actively sharing.
+   */
+  reconcileAfterResume(): void {
+    for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
+    for (const [id, link] of [...this.links.entries()]) {
+      if (!this.wantsLink(id)) {
+        this.removePeer(id);
+      } else if (link.connectionState !== "connected") {
+        this.closeAndRetireLink(id, link);
+        this.cb.onRemoteStreamGone(id);
+      } else if (link.signalingState === "have-local-offer") {
+        link.retryUnansweredOffer();
+      }
+    }
+    if (this.capture !== null) {
+      for (const id of this.members.keys()) {
+        if (!this.links.has(id)) this.addPeer(id);
+      }
+    }
+  }
+
+  /**
+   * Drop an unhealthy link when a known peer resumes in place (`replaces === peer.id`),
+   * and re-offer immediately if we are actively sharing.
+   */
+  reconnectPeerIfUnhealthy(peerId: PeerId): void {
+    if (!this.members.has(peerId)) return;
+    this.resetReplaceState(peerId);
+    const link = this.links.get(peerId);
+    if (link && link.connectionState !== "connected") {
+      this.closeAndRetireLink(peerId, link);
+      this.cb.onRemoteStreamGone(peerId);
+    } else if (link?.signalingState === "have-local-offer") {
+      link.retryUnansweredOffer();
+    }
+    if (!this.links.has(peerId) && this.capture !== null) this.addPeer(peerId);
   }
 
   /**
@@ -160,6 +462,8 @@ export class Mesh {
    * not sharing themselves, since those existed only to carry our stream.
    */
   async setCapture(capture: CaptureResult | null): Promise<void> {
+    this.captureSeq++;
+    for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
     if (capture) {
       // Create missing links before storing this.capture so addPeer does not fire
       // an un-awaited attachCapture; then attach (and await) every link once.
@@ -254,6 +558,9 @@ export class Mesh {
   }
 
   close(): void {
+    for (const id of [...this.replaceState.keys()]) this.resetReplaceState(id);
+    this.retiredRemoteSids.clear();
+    this.peerSignalQueues.clear();
     for (const l of this.links.values()) l.close();
     this.links.clear();
   }

@@ -1,4 +1,4 @@
-import { type PeerId, z } from "@shared/protocol";
+import { type IceCandidateInit, type PeerId, z } from "@shared/protocol";
 import type { QualityPreset } from "./capture";
 import { type CodecName, type DegradationMode, mungeOpusSdp, mungeVideoSdp } from "./quality";
 
@@ -127,3 +127,166 @@ export class ControlRateLimiter {
     this.clearDeferred();
   }
 }
+
+/**
+ * Extract the SDP origin session ID (`o=<user> <session-id> ...`, RFC 8829).
+ * Each RTCPeerConnection creates a unique session ID that stays constant across
+ * renegotiations on that connection and changes whenever the peer creates a new PC.
+ */
+export function parseSdpSessionId(sdp: string): string | null {
+  const match = /^o=\S+[ \t]+(\S+)/m.exec(sdp);
+  return match?.[1] ?? null;
+}
+
+/** Whether an SDP offer/answer already negotiates an SCTP data channel section. */
+export function sdpHasDataChannel(sdp: string): boolean {
+  return /^m=application\b/m.test(sdp);
+}
+
+/** Count SDP `m=` media sections (`<= 3` for a fresh initial offer, `<= 5` mutual). */
+export function sdpMediaLineCount(sdp: string): number {
+  return (sdp.match(/^m=/gm) ?? []).length;
+}
+
+/**
+ * Detect WebRTC SDP m-line / session mismatch errors thrown when a peer replaces
+ * its RTCPeerConnection and sends a fresh offer to an older PeerConnection.
+ */
+export function isIncompatibleSdpError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.name === "InvalidAccessError" ||
+    err.name === "InvalidModificationError" ||
+    /m-lines/i.test(err.message)
+  );
+}
+
+const CONNECT_STALL_MS = 4_000;
+const OFFER_TIMEOUT_MS = 5_000;
+const POLITE_STALL_STAGGER_MS = 1_500;
+
+interface StallWatchdogCallbacks {
+  onRestartIce: () => void;
+  onOfferTimeout: () => void;
+  onEscalateReplace: () => void;
+}
+
+interface StallWatchdogState {
+  closed: boolean;
+  isSending: boolean;
+  polite: boolean;
+  remoteSharing: boolean;
+  connectionState: RTCPeerConnectionState;
+  signalingState: RTCSignalingState;
+  hasRemoteDescription: boolean;
+}
+
+/**
+ * Guards an active sender link against getting wedged after glare rollback
+ * (Chrome leaving iceConnectionState === "new" with zero candidates) or a lost
+ * offer / silent remote teardown. Escalates to full link replacement after one
+ * bounded retry so links can never livelock on retired or incompatible sessions.
+ */
+export class LinkStallWatchdog {
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private mode: "idle" | "offer" | "connect" = "idle";
+  private recoveryStep = 0;
+  private offerRetries = 0;
+  private readonly cb: StallWatchdogCallbacks;
+
+  constructor(cb: StallWatchdogCallbacks) {
+    this.cb = cb;
+  }
+
+  sync(state: StallWatchdogState): void {
+    if (state.closed || !state.isSending) {
+      this.clear();
+      return;
+    }
+    if (state.signalingState === "have-local-offer") {
+      if (this.offerRetries >= 2) return;
+      this.arm("offer", OFFER_TIMEOUT_MS);
+      return;
+    }
+    if (state.connectionState === "connected") {
+      this.recoveryStep = 0;
+      this.offerRetries = 0;
+      this.clear();
+      return;
+    }
+    if (state.signalingState === "stable" && state.hasRemoteDescription) {
+      if (this.recoveryStep >= 2) return;
+      const stagger = state.polite && state.remoteSharing && this.recoveryStep === 0 ? POLITE_STALL_STAGGER_MS : 0;
+      this.arm("connect", CONNECT_STALL_MS + stagger);
+      return;
+    }
+    this.clear();
+  }
+
+  private arm(nextMode: "offer" | "connect", delayMs: number): void {
+    if (this.timer !== null && this.mode === nextMode) return;
+    this.clear();
+    this.mode = nextMode;
+    this.timer = setTimeout(() => {
+      const firedMode = this.mode;
+      this.timer = null;
+      this.mode = "idle";
+      if (firedMode === "offer") {
+        if (this.offerRetries === 0) {
+          this.offerRetries = 1;
+          this.cb.onOfferTimeout();
+          this.arm("offer", OFFER_TIMEOUT_MS);
+          return;
+        }
+        this.offerRetries = 2;
+        this.cb.onEscalateReplace();
+        return;
+      }
+      if (this.recoveryStep === 0) {
+        this.recoveryStep = 1;
+        this.cb.onRestartIce();
+        this.arm("connect", CONNECT_STALL_MS);
+        return;
+      }
+      this.recoveryStep = 2;
+      this.cb.onEscalateReplace();
+    }, delayMs);
+  }
+
+  clear(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.mode = "idle";
+  }
+
+  close(): void {
+    this.recoveryStep = 0;
+    this.offerRetries = 0;
+    this.clear();
+  }
+}
+
+const MAX_PENDING_ICE = 64;
+
+/** Bounded buffer for ICE candidates that arrive before remoteDescription is set. */
+export class PendingIceBuffer {
+  private queue: IceCandidateInit[] = [];
+
+  push(candidate: IceCandidateInit): void {
+    if (this.queue.length < MAX_PENDING_ICE) this.queue.push(candidate);
+  }
+
+  drain(): IceCandidateInit[] {
+    if (this.queue.length === 0) return [];
+    const items = this.queue;
+    this.queue = [];
+    return items;
+  }
+
+  clear(): void {
+    this.queue = [];
+  }
+}
+
