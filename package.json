@@ -57,7 +57,7 @@
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
     "fast-check": "^4.11.0",
-    "knip": "^6.55.0",
+    "knip": "^6.56.0",
     "oxlint": "^1.97.0",
     "oxlint-tsgolint": "^7.0.2009",
     "playwright-core": "^1",
