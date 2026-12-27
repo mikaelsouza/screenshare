@@ -54,7 +54,7 @@
     "@vitest/coverage-v8": "^5.1.2",
     "concurrently": "^10.1.0",
     "cross-env": "^10.1.0",
-    "electron": "^45.7.0",
+    "electron": "^45.8.2",
     "electron-builder": "^26.18.0",
     "fast-check": "^4.11.0",
     "knip": "^6.55.0",
